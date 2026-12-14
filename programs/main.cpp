@@ -91,6 +91,9 @@ int main(int argc_, char ** argv_)
     {
         if (isRaftKeeperSymlink(application.first, argv))
         {
+            /// Also accept a redundant application argument after the symlink,
+            /// e.g. `raftkeeper-server --server ...`.
+            isRaftKeeperArgument(application.first, argv);
             main_func = application.second;
             break;
         }

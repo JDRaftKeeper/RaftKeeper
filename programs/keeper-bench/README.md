@@ -3,6 +3,11 @@
 `raftkeeper keeper-bench` generates a synthetic ZooKeeper workload against one
 or more RaftKeeper/ZooKeeper-compatible endpoints.
 
+Generic workloads work against any ZooKeeper-compatible server. The ClickHouse
+ReplicatedMergeTree workload uses RaftKeeper's `CreateIfNotExists` opcode (502)
+for resumable prefill, so it requires a RaftKeeper server that supports that
+extension.
+
 ## Unified runner
 
 `bench.py` is the recommended entry point. It owns prefill, workload execution,
@@ -41,7 +46,9 @@ directory is rejected instead of being overwritten.
 Use `--profile smoke` for a small validation. Use `--reuse-existing` with an
 explicit `--root-name` to skip prefill for repeated A/B tests. Add
 `--drop-late-requests` when a capacity test should shed overdue offered load
-instead of modeling production backlog.
+instead of modeling production backlog. If you override `--duration` below the
+profile's `snapshot_at`, set `--snapshot-at` below the new duration or pass a
+negative value to disable the snapshot.
 
 ```bash
 ./build/programs/raftkeeper keeper-bench \
@@ -158,10 +165,13 @@ python3 programs/keeper-bench/monitor_keeper.py \
 
 `--reset-stats` sends the `srst` four-letter command and must only be used on a
 dedicated benchmark cluster. `--snapshot-server` must identify the leader or a
-standalone node. After `csnp` schedules a snapshot, monitoring continues on that
-endpoint until `lgif` reports `last_snapshot_idx` at least as large as the returned
-index, even if the endpoint becomes a follower. Failure to verify completion
-within 300 seconds fails the run; both four-letter commands must be enabled.
+standalone node, and is monitored from the start of sampling even if omitted from
+`--servers`. `--snapshot-at` must be less than `--duration`; a benchmark that ends
+before the scheduled trigger simply skips snapshot verification. After `csnp`
+schedules a snapshot, monitoring continues on that endpoint until `lgif` reports
+`last_snapshot_idx` at least as large as the returned index, even if the endpoint
+becomes a follower. Failure to verify completion within 300 seconds of the `csnp`
+trigger fails the run; both four-letter commands must be enabled.
 
 Snapshot counts, duration, and blocking time in reports sum observed node-local
 counter increments across all monitored endpoints, including followers. These

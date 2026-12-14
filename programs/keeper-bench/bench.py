@@ -74,8 +74,8 @@ def run_and_tee(command, output_path):
 def collect_state(servers):
     state = {}
     for endpoint in servers:
-        host, port = parse_server(endpoint)
         try:
+            host, port = parse_server(endpoint)
             state[endpoint] = read_metrics(host, port)
         except Exception as exception:
             state[endpoint] = {"error": repr(exception)}
@@ -91,8 +91,9 @@ def format_measurement(result, name, spec, scale=1, unit=""):
     return "N/A" if value is None else f"{format(value / scale if scale != 1 else value, spec)}{unit}"
 
 
-def generate_report(output_dir, manifest, return_code):
-    benchmark_text = (output_dir / "benchmark.log").read_text(encoding="utf-8")
+def generate_report(output_dir, manifest, return_code, extra_monitor_errors=None):
+    benchmark_log = output_dir / "benchmark.log"
+    benchmark_text = benchmark_log.read_text(encoding="utf-8") if benchmark_log.exists() else ""
     state_before_path = output_dir / "state-before.json"
     state_before = json.loads(state_before_path.read_text(encoding="utf-8")) if state_before_path.exists() else {}
     result_pattern = re.compile(
@@ -145,67 +146,92 @@ def generate_report(output_dir, manifest, return_code):
     last_znode_count = None
     node_samples = {}
     monitor_errors = {}
-    with (output_dir / "keeper-metrics.csv").open(encoding="utf-8") as metrics_file:
-        for row in csv.DictReader(metrics_file):
-            host = row["host"]
-            if row["error"]:
-                monitor_errors[host] = row["error"]
-                previous.pop(host, None)
-                continue
-            required_counters = (
-                "zk_cnt_readlatency",
-                "zk_sum_readlatency",
-                "zk_cnt_updatelatency",
-                "zk_sum_updatelatency",
-            )
-            elapsed = float(row["elapsed_seconds"])
-            sample = node_samples.setdefault(host, {"state": "", "max_connections": 0})
-            sample["state"] = row["zk_server_state"] or sample["state"]
-            if row["zk_num_alive_connections"]:
-                sample["max_connections"] = max(sample["max_connections"], int(row["zk_num_alive_connections"]))
-            if row["zk_znode_count"] and row["zk_server_state"] in ("leader", "standalone"):
-                znode_count = int(row["zk_znode_count"])
-                first_znode_count = znode_count if first_znode_count is None else first_znode_count
-                last_znode_count = znode_count
+    if extra_monitor_errors:
+        monitor_errors["monitor"] = "; ".join(str(error) for error in extra_monitor_errors)
+    sample_rows = 0
+    metrics_path = output_dir / "keeper-metrics.csv"
+    if metrics_path.exists():
+        with metrics_path.open(encoding="utf-8", errors="replace") as metrics_file:
+            reader = csv.DictReader(metrics_file)
+            if reader.fieldnames is None or not {"elapsed_seconds", "host", "error"}.issubset(reader.fieldnames):
+                monitor_errors["metrics"] = "missing or invalid metrics header"
+            else:
+                for line_number, row in enumerate(reader, start=2):
+                    try:
+                        host = row.get("host") or ""
+                        if not host:
+                            raise ValueError("missing host")
+                        error = row.get("error") or ""
+                        if error:
+                            monitor_errors[host] = error
+                            previous.pop(host, None)
+                            continue
+                        elapsed_raw = row.get("elapsed_seconds")
+                        if not elapsed_raw:
+                            raise ValueError("missing elapsed_seconds")
+                        elapsed = float(elapsed_raw)
 
-            # Snapshot counters are node-local. Keep following every endpoint after
-            # role changes and sum increments, never historical counters across nodes.
-            snapshot_counters = ("zk_snap_count", "zk_snap_time_ms", "zk_snap_blocking_time_ms")
-            if all(row[name] for name in snapshot_counters):
-                snapshot_values = tuple(int(row[name]) for name in snapshot_counters)
-                old_snapshots = previous_snapshots.get(host, snapshot_values)
-                if all(value >= old for value, old in zip(snapshot_values, old_snapshots)):
-                    snapshot_count += snapshot_values[0] - old_snapshots[0]
-                    snapshot_time_ms += snapshot_values[1] - old_snapshots[1]
-                    snapshot_blocking_ms += snapshot_values[2] - old_snapshots[2]
-                previous_snapshots[host] = snapshot_values
-            if row["zk_in_snapshot"] == "1":
-                snapshot_start = elapsed if snapshot_start is None else snapshot_start
-                snapshot_end = elapsed
+                        def cell(name):
+                            return row.get(name) or ""
 
-            if any(not row[name] for name in required_counters):
-                monitor_errors[host] = "partial metrics sample"
-                previous.pop(host, None)
-                continue
+                        required_counters = (
+                            "zk_cnt_readlatency",
+                            "zk_sum_readlatency",
+                            "zk_cnt_updatelatency",
+                            "zk_sum_updatelatency",
+                        )
+                        sample = node_samples.setdefault(host, {"state": "", "max_connections": 0})
+                        sample["state"] = cell("zk_server_state") or sample["state"]
+                        if cell("zk_num_alive_connections"):
+                            sample["max_connections"] = max(
+                                sample["max_connections"], int(cell("zk_num_alive_connections"))
+                            )
+                        if cell("zk_znode_count") and cell("zk_server_state") in ("leader", "standalone"):
+                            znode_count = int(cell("zk_znode_count"))
+                            first_znode_count = znode_count if first_znode_count is None else first_znode_count
+                            last_znode_count = znode_count
 
-            if host in previous:
-                old = previous[host]
-                delta_seconds = elapsed - float(old["elapsed_seconds"])
-                counters_reset = any(int(row[name]) < int(old[name]) for name in required_counters)
-                if delta_seconds > 0 and not counters_reset:
-                    bucket = int(elapsed)
-                    interval = intervals.setdefault(bucket, {}).setdefault(host, new_interval())
-                    # Combine samples within each endpoint before summing endpoint rates.
-                    read_delta = int(row["zk_cnt_readlatency"] or 0) - int(old["zk_cnt_readlatency"] or 0)
-                    write_delta = int(row["zk_cnt_updatelatency"] or 0) - int(old["zk_cnt_updatelatency"] or 0)
-                    read_sum_delta = int(row["zk_sum_readlatency"] or 0) - int(old["zk_sum_readlatency"] or 0)
-                    write_sum_delta = int(row["zk_sum_updatelatency"] or 0) - int(old["zk_sum_updatelatency"] or 0)
-                    interval["seconds"] += delta_seconds
-                    interval["read_count"] += read_delta
-                    interval["read_sum_ms"] += read_sum_delta
-                    interval["write_count"] += write_delta
-                    interval["write_sum_ms"] += write_sum_delta
-            previous[host] = row
+                        # Snapshot counters are node-local. Keep following every endpoint after
+                        # role changes and sum increments, never historical counters across nodes.
+                        snapshot_counters = ("zk_snap_count", "zk_snap_time_ms", "zk_snap_blocking_time_ms")
+                        if all(cell(name) for name in snapshot_counters):
+                            snapshot_values = tuple(int(cell(name)) for name in snapshot_counters)
+                            old_snapshots = previous_snapshots.get(host, snapshot_values)
+                            if all(value >= old for value, old in zip(snapshot_values, old_snapshots)):
+                                snapshot_count += snapshot_values[0] - old_snapshots[0]
+                                snapshot_time_ms += snapshot_values[1] - old_snapshots[1]
+                                snapshot_blocking_ms += snapshot_values[2] - old_snapshots[2]
+                            previous_snapshots[host] = snapshot_values
+                        if cell("zk_in_snapshot") == "1":
+                            snapshot_start = elapsed if snapshot_start is None else snapshot_start
+                            snapshot_end = elapsed
+
+                        if any(not cell(name) for name in required_counters):
+                            monitor_errors[host] = "partial metrics sample"
+                            previous.pop(host, None)
+                            continue
+                        sample_rows += 1
+
+                        if host in previous:
+                            old = previous[host]
+                            delta_seconds = elapsed - float(old["elapsed_seconds"])
+                            counters_reset = any(int(cell(name)) < int(old[name]) for name in required_counters)
+                            if delta_seconds > 0 and not counters_reset:
+                                bucket = int(elapsed)
+                                interval = intervals.setdefault(bucket, {}).setdefault(host, new_interval())
+                                # Combine samples within each endpoint before summing endpoint rates.
+                                read_delta = int(cell("zk_cnt_readlatency")) - int(old["zk_cnt_readlatency"])
+                                write_delta = int(cell("zk_cnt_updatelatency")) - int(old["zk_cnt_updatelatency"])
+                                read_sum_delta = int(cell("zk_sum_readlatency")) - int(old["zk_sum_readlatency"])
+                                write_sum_delta = int(cell("zk_sum_updatelatency")) - int(old["zk_sum_updatelatency"])
+                                interval["seconds"] += delta_seconds
+                                interval["read_count"] += read_delta
+                                interval["read_sum_ms"] += read_sum_delta
+                                interval["write_count"] += write_delta
+                                interval["write_sum_ms"] += write_sum_delta
+                        previous[host] = row
+                    except (KeyError, TypeError, ValueError) as exception:
+                        monitor_errors["metrics"] = f"invalid metrics row {line_number}: {exception}"
 
     interval_results = []
     for second, endpoints in sorted(intervals.items()):
@@ -244,7 +270,12 @@ def generate_report(output_dir, manifest, return_code):
         "session_timeout_ms": manifest["session_timeout_ms"],
     }
     statistics_complete = all(benchmark_results.values()) and errors_match is not None
-    status = ("complete" if statistics_complete and not monitor_errors else "incomplete") if return_code == 0 else f"failed (rc={return_code})"
+    if return_code != 0:
+        status = f"failed (rc={return_code})"
+    elif statistics_complete and not monitor_errors and sample_rows > 0:
+        status = "complete"
+    else:
+        status = "incomplete"
     report = {
         "status": status,
         "monitor_errors": monitor_errors,
@@ -378,10 +409,42 @@ def main():
         key: getattr(args, key) if getattr(args, key) is not None else value
         for key, value in profile.items()
     }
-    if resolved["snapshot_at"] is not None and resolved["snapshot_at"] < 0:
-        resolved["snapshot_at"] = None
+
+    def require_positive(name, value):
+        if value is None or value <= 0:
+            parser.error(f"{name} must be positive")
+        return value
+
+    def require_non_negative(name, value):
+        if value is None or value < 0:
+            parser.error(f"{name} must not be negative")
+        return value
+
+    require_positive("--duration", resolved["duration"])
+    require_positive("--concurrency", resolved["concurrency"])
+    require_positive("--pipeline-depth", resolved["pipeline_depth"])
+    require_non_negative("--read-qps", resolved["read_qps"])
+    require_non_negative("--write-qps", resolved["write_qps"])
+    require_non_negative("--create-qps", resolved["create_qps"])
+    if resolved["read_qps"] + resolved["write_qps"] == 0:
+        parser.error("--read-qps plus --write-qps must be positive")
     if resolved["create_qps"] > resolved["write_qps"]:
         parser.error("--create-qps must not exceed --write-qps")
+    require_positive("--metadata-groups", resolved["metadata_groups"])
+    require_positive("--children-per-list", resolved["children_per_list"])
+    if resolved["multi_size"] < 3:
+        parser.error("--multi-size must be at least 3")
+    require_positive("--monitor-interval", args.monitor_interval)
+    require_positive("--operation-timeout-ms", args.operation_timeout_ms)
+    require_positive("--session-timeout-ms", args.session_timeout_ms)
+    if args.operation_timeout_ms > args.session_timeout_ms:
+        parser.error("--operation-timeout-ms must not exceed --session-timeout-ms")
+
+    if resolved["snapshot_at"] is not None:
+        if resolved["snapshot_at"] < 0:
+            resolved["snapshot_at"] = None
+        elif resolved["snapshot_at"] >= resolved["duration"]:
+            parser.error("--snapshot-at must be less than --duration (use a negative value to disable the snapshot)")
 
     timestamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
     root_name = args.root_name or f"{args.profile}_{timestamp}"
@@ -455,8 +518,18 @@ def main():
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     if not args.reuse_existing:
-        setup_return_code = run_and_tee(setup_command, output_dir / "setup.log")
+        try:
+            setup_return_code = run_and_tee(setup_command, output_dir / "setup.log")
+        except OSError as exception:
+            message = f"Failed to start setup: {exception!r}"
+            with (output_dir / "setup.log").open("a", encoding="utf-8") as setup_log:
+                setup_log.write(message + "\n")
+            print(message, file=sys.stderr)
+            generate_report(output_dir, manifest, 127)
+            return 127
         if setup_return_code != 0:
+            generate_report(output_dir, manifest, setup_return_code)
+            print(f"setup_failed rc={setup_return_code} root={manifest['root_path']} output={output_dir}")
             return setup_return_code
     if args.setup_only:
         print(f"setup_complete root={manifest['root_path']} output={output_dir}")
@@ -475,10 +548,16 @@ def main():
         start_marker="Run benchmark for",
         benchmark_command=workload_command,
     )
-    return_code = run_benchmark(monitor_args)
+    try:
+        return_code = run_benchmark(monitor_args)
+    except Exception as exception:
+        print(f"Benchmark failed: {exception!r}", file=sys.stderr)
+        return_code = 1
+        extra_monitor_errors = [repr(exception)]
+    else:
+        extra_monitor_errors = getattr(monitor_args, "monitor_errors", None)
     (output_dir / "state-after.json").write_text(json.dumps(collect_state(args.servers), indent=2), encoding="utf-8")
-    if (output_dir / "keeper-metrics.csv").exists():
-        generate_report(output_dir, manifest, return_code)
+    generate_report(output_dir, manifest, return_code, extra_monitor_errors=extra_monitor_errors)
     print(f"benchmark_complete rc={return_code} root={manifest['root_path']} output={output_dir}")
     return return_code
 

@@ -90,6 +90,25 @@ def parse_server(value):
     return host.strip("[]"), int(port)
 
 
+def endpoints_match(first, second):
+    first_host, first_port = parse_server(first)
+    second_host, second_port = parse_server(second)
+    if first_port != second_port:
+        return False
+    if first_host.lower() == second_host.lower():
+        return True
+    try:
+        first_addresses = {
+            info[4][0] for info in socket.getaddrinfo(first_host, first_port, type=socket.SOCK_STREAM)
+        }
+        second_addresses = {
+            info[4][0] for info in socket.getaddrinfo(second_host, second_port, type=socket.SOCK_STREAM)
+        }
+        return bool(first_addresses & second_addresses)
+    except OSError:
+        return False
+
+
 def sample_row(endpoint, host, port, started, metrics, error):
     return {
         "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
@@ -100,8 +119,8 @@ def sample_row(endpoint, host, port, started, metrics, error):
     }
 
 
-def wait_for_snapshot_completion(writer, output, endpoint, host, port, requested_index, started):
-    deadline = time.monotonic() + SNAPSHOT_COMPLETION_TIMEOUT
+def wait_for_snapshot_completion(writer, output, endpoint, host, port, requested_index, started, deadline=None):
+    deadline = time.monotonic() + SNAPSHOT_COMPLETION_TIMEOUT if deadline is None else deadline
     while True:
         completed = False
         try:
@@ -129,7 +148,19 @@ def wait_for_snapshot_completion(writer, output, endpoint, host, port, requested
 
 
 def monitor(args, stop_event=None):
+    if args.snapshot_at is not None and args.snapshot_at >= args.duration:
+        raise ValueError("--snapshot-at must be less than --duration")
+
     servers = [(value, *parse_server(value)) for value in args.servers]
+    snapshot_server = args.snapshot_server
+    if snapshot_server:
+        monitored = next(
+            (value for value, _, _ in servers if endpoints_match(value, snapshot_server)), None
+        )
+        if monitored is not None:
+            snapshot_server = monitored
+        else:
+            servers.append((snapshot_server, *parse_server(snapshot_server)))
     if args.reset_stats:
         for _, host, port in servers:
             send_four_letter(host, port, "srst")
@@ -139,6 +170,8 @@ def monitor(args, stop_event=None):
     next_sample = started
     snapshot_thread = None
     snapshot_endpoint = None
+    snapshot_requested_at = None
+    snapshot_verified = False
     snapshot_result = {}
 
     with open(args.output, "w", newline="", encoding="utf-8") as output:
@@ -165,8 +198,8 @@ def monitor(args, stop_event=None):
             output.flush()
 
             if args.snapshot_at is not None and snapshot_thread is None and elapsed >= args.snapshot_at:
-                if args.snapshot_server:
-                    snapshot_endpoint = args.snapshot_server
+                if snapshot_server:
+                    snapshot_endpoint = snapshot_server
                 else:
                     leader = next(
                         (row for row in samples if row.get("zk_server_state") in ("leader", "standalone")), None
@@ -175,6 +208,7 @@ def monitor(args, stop_event=None):
                         snapshot_endpoint = leader["host"]
                 if snapshot_endpoint is not None:
                     snapshot_host, snapshot_port = parse_server(snapshot_endpoint)
+                    snapshot_requested_at = time.monotonic()
                     snapshot_thread = threading.Thread(
                         target=trigger_snapshot,
                         args=(snapshot_host, snapshot_port, snapshot_result),
@@ -182,8 +216,35 @@ def monitor(args, stop_event=None):
                     )
                     snapshot_thread.start()
 
+            if snapshot_thread is not None and not snapshot_thread.is_alive() and "error" in snapshot_result:
+                raise RuntimeError(snapshot_result["error"])
+
+            if (
+                snapshot_thread is not None
+                and not snapshot_thread.is_alive()
+                and "response" in snapshot_result
+                and not snapshot_verified
+                and snapshot_requested_at is not None
+                and time.monotonic() >= snapshot_requested_at + SNAPSHOT_COMPLETION_TIMEOUT
+            ):
+                wait_for_snapshot_completion(
+                    writer,
+                    output,
+                    snapshot_endpoint,
+                    snapshot_host,
+                    snapshot_port,
+                    int(snapshot_result["response"]),
+                    started,
+                    deadline=snapshot_requested_at + SNAPSHOT_COMPLETION_TIMEOUT,
+                )
+                snapshot_verified = True
+
             next_sample += args.interval
-            wait_seconds = max(0, next_sample - time.monotonic())
+            now = time.monotonic()
+            if next_sample <= now:
+                # Skip missed intervals instead of emitting a catch-up burst of samples.
+                next_sample = now + args.interval
+            wait_seconds = next_sample - now
             if stop_event is None:
                 time.sleep(wait_seconds)
             elif stop_event.wait(wait_seconds):
@@ -197,11 +258,23 @@ def monitor(args, stop_event=None):
                 raise TimeoutError("Snapshot request did not finish within 130 seconds")
             if "error" in snapshot_result:
                 raise RuntimeError(snapshot_result["error"])
-            wait_for_snapshot_completion(
-                writer, output, snapshot_endpoint, snapshot_host, snapshot_port, int(snapshot_result["response"]), started
-            )
+            if not snapshot_verified:
+                requested_at = snapshot_requested_at if snapshot_requested_at is not None else time.monotonic()
+                wait_for_snapshot_completion(
+                    writer,
+                    output,
+                    snapshot_endpoint,
+                    snapshot_host,
+                    snapshot_port,
+                    int(snapshot_result["response"]),
+                    started,
+                    deadline=requested_at + SNAPSHOT_COMPLETION_TIMEOUT,
+                )
     if snapshot_thread is None and args.snapshot_at is not None:
-        raise RuntimeError("Benchmark ended before the requested snapshot was triggered")
+        # A benchmark that ends early (or fails) before the scheduled snapshot is not a
+        # monitoring failure; there is simply nothing to verify.
+        if stop_event is None or not stop_event.is_set():
+            raise RuntimeError("Benchmark ended before the requested snapshot was triggered")
 
 
 def run_benchmark(args):
@@ -214,12 +287,20 @@ def run_benchmark(args):
     stop_event = threading.Event()
     monitor_thread = None
     monitor_errors = []
+    monitor_failed = threading.Event()
+
+    def record_errors(message=None):
+        errors = [repr(exception) for exception in monitor_errors]
+        if message:
+            errors.append(message)
+        args.monitor_errors = errors
 
     def monitor_target():
         try:
             monitor(args, stop_event)
         except Exception as exception:
             monitor_errors.append(exception)
+            monitor_failed.set()
             # A benchmark prints nothing between the start marker and its results, so the
             # read loop below cannot notice a dead monitor until the run ends. Terminate
             # the child to unblock the loop and stop issuing requests.
@@ -230,13 +311,19 @@ def run_benchmark(args):
     process = None
     monitor_timeout = args.duration + SNAPSHOT_COMPLETION_TIMEOUT + 130
     try:
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exception:
+            message = f"Failed to start benchmark: {exception!r}"
+            print(message, file=sys.stderr)
+            args.monitor_errors = [message]
+            return 2
         with process.stdout:
             for line in process.stdout:
                 sys.stdout.write(line)
@@ -247,12 +334,12 @@ def run_benchmark(args):
                 if monitor_thread is None and args.start_marker in line:
                     monitor_thread = threading.Thread(target=monitor_target, daemon=True)
                     monitor_thread.start()
-                if monitor_errors or (monitor_thread and not monitor_thread.is_alive()):
+                if monitor_failed.is_set():
                     if process.poll() is None:
                         process.terminate()
                     break
         try:
-            return_code = process.wait(timeout=10 if monitor_errors else None)
+            return_code = process.wait(timeout=10 if monitor_failed.is_set() else None)
         except subprocess.TimeoutExpired:
             process.kill()
             return_code = process.wait()
@@ -274,16 +361,23 @@ def run_benchmark(args):
     if monitor_thread:
         monitor_thread.join(timeout=monitor_timeout)
     else:
-        print(f"Start marker not found: {args.start_marker!r}", file=sys.stderr)
+        message = f"Start marker not found: {args.start_marker!r}"
+        print(message, file=sys.stderr)
+        record_errors(message)
         return return_code or 2
 
     if monitor_thread.is_alive():
-        print("Keeper monitor did not finish before its timeout", file=sys.stderr)
+        message = "Keeper monitor did not finish before its timeout"
+        print(message, file=sys.stderr)
+        record_errors(message)
         return return_code or 2
 
     if monitor_errors:
-        print(f"Keeper monitor failed: {monitor_errors[0]!r}", file=sys.stderr)
-        return return_code or 2
+        message = f"Keeper monitor failed: {monitor_errors[0]!r}"
+        print(message, file=sys.stderr)
+        record_errors(message)
+        return 2
+    record_errors()
     return return_code
 
 

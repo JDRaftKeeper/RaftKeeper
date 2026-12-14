@@ -5,6 +5,7 @@
 #include <mutex>
 #include <random>
 
+#include <common/types.h>
 #include <Common/ThreadPool.h>
 
 #include <ZooKeeper/ZooKeeper.h>
@@ -12,7 +13,9 @@
 #include <ZooKeeper/ZooKeeperConstants.h>
 #include <ZooKeeper/ZooKeeperImpl.h>
 
-using String = std::string;
+namespace RK
+{
+
 using Strings = std::vector<String>;
 using Ops = std::vector<std::pair<Coordination::OpNum, size_t>>;
 using ZooKeeperPtr = std::shared_ptr<Coordination::ZooKeeper>;
@@ -35,7 +38,8 @@ struct ClickHouseWorkloadOptions
 };
 
 
-class ReservoirSampler
+/// Named differently from RK::ReservoirSampler in Service/Metrics.h to avoid an ODR clash.
+class BenchmarkReservoirSampler
 {
 public:
     static constexpr UInt64 DEFAULT_SIZE = 102400;
@@ -66,7 +70,7 @@ public:
     UInt64 getCount() const { return count.load(); }
 
 private:
-    ReservoirSampler reservoir_sampler;
+    BenchmarkReservoirSampler reservoir_sampler;
     std::atomic<UInt64> count{0};
     std::atomic<UInt64> sum{0};
 };
@@ -172,3 +176,5 @@ private:
 
     String root_path;
 };
+
+}

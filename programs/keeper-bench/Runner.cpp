@@ -6,8 +6,10 @@
 #include <deque>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <thread>
+#include <unordered_set>
 #include <unistd.h>
 
 #include <Poco/AutoPtr.h>
@@ -22,15 +24,15 @@
 #include "ZooKeeper/KeeperException.h"
 
 
-using namespace RK;
-
 namespace RK::ErrorCodes
 {
 extern const int LOGICAL_ERROR;
 }
 
+namespace RK
+{
 
-std::vector<UInt64> ReservoirSampler::getSnapshot() const
+std::vector<UInt64> BenchmarkReservoirSampler::getSnapshot() const
 {
     size_t s = std::min(DEFAULT_SIZE, count.load());
 
@@ -42,7 +44,7 @@ std::vector<UInt64> ReservoirSampler::getSnapshot() const
     return copy;
 }
 
-void ReservoirSampler::update(RK::UInt64 value)
+void BenchmarkReservoirSampler::update(RK::UInt64 value)
 {
     UInt64 c = count.fetch_add(1);
 
@@ -230,12 +232,29 @@ void createOrSet(ZooKeeperPtr zk, const std::string & path, const std::string & 
         throw zkutil::KeeperException(error, path);
 }
 
-void createEphemeral(ZooKeeperPtr zk, const std::string & path, const std::string & data)
+void createEphemeral(ZooKeeperPtr zk, const std::string & path, const std::string & data, bool allow_exists = false)
 {
     std::string path_created;
     Coordination::Error code = createImpl(zk, path, data, zkutil::CreateMode::Ephemeral, path_created);
-    if (code != Coordination::Error::ZOK)
-        throw zkutil::KeeperException(code, path);
+    if (code == Coordination::Error::ZOK || (allow_exists && code == Coordination::Error::ZNODEEXISTS))
+        return;
+    throw zkutil::KeeperException(code, path);
+}
+
+Coordination::Error removeImpl(ZooKeeperPtr zk, const std::string & path, int32_t version = -1)
+{
+    Coordination::Error code = Coordination::Error::ZOK;
+    Poco::Event event;
+
+    auto callback = [&](const Coordination::RemoveResponse & response)
+    {
+        SCOPE_EXIT(event.set());
+        code = response.error;
+    };
+
+    zk->remove(path, version, callback);
+    event.wait();
+    return code;
 }
 
 void createBatch(ZooKeeperPtr zk, const Coordination::Requests & requests)
@@ -329,7 +348,15 @@ void getChildren(ZooKeeperPtr zk, const std::string & path, Strings & result)
     auto response = future_result.get();
     Coordination::Error code = response.error;
     if (code == Coordination::Error::ZOK)
-        result = response.names.toStrings();
+    {
+        /// Iterate instead of toStrings(): CompactStrings::toStrings currently drops the
+        /// first child and appends an empty string (pre-existing server bug, not touched
+        /// here), while the iterator path is correct.
+        result.clear();
+        result.reserve(response.names.size());
+        for (auto name : response.names)
+            result.emplace_back(name.toString());
+    }
 
     if (code == Coordination::Error::ZOK)
         return;
@@ -370,6 +397,8 @@ void Runner::setupClickHouseWorkload(ZooKeeperPtr zk)
             request->path = path;
             request->data = data;
             /// Resuming a prefilled tree must not replay every existing node one by one.
+            /// This uses RaftKeeper's CreateIfNotExists opcode (502); standard ZooKeeper
+            /// servers do not implement it (see README).
             request->not_exists = true;
             requests.emplace_back(std::move(request));
             if (requests.size() == CREATE_BATCH_SIZE)
@@ -399,33 +428,41 @@ void Runner::setupClickHouseWorkload(ZooKeeperPtr zk)
 
 void Runner::validateClickHouseWorkload(ZooKeeperPtr zk)
 {
-    auto validate_group = [&](size_t group_index)
+    auto ensure_exists = [&](const String & path)
     {
-        const String group_path = getMetadataGroupPath(root_path, group_index);
-        const Strings paths{
-            group_path + "/blocks",
-            group_path + "/replicas/r0/parts",
-            group_path + "/replicas/r1/parts",
-        };
-        for (const auto & path : paths)
+        Strings children;
+        getChildren(zk, path, children);
+    };
+    auto validate_children = [&](const String & path, const auto & expected_name)
+    {
+        Strings children;
+        getChildren(zk, path, children);
+        std::unordered_set<String> present(children.begin(), children.end());
+        for (size_t i = 0; i < clickhouse_workload.children_per_list; ++i)
         {
-            Strings children;
-            getChildren(zk, path, children);
-            if (children.size() < clickhouse_workload.children_per_list)
+            const String expected = expected_name(i);
+            if (!present.contains(expected))
             {
                 throw Exception(
                     ErrorCodes::LOGICAL_ERROR,
-                    "ClickHouse workload path {} has {} children, expected at least {}",
+                    "ClickHouse workload path {} is missing child {} ({} children present, expected at least {})",
                     path,
+                    expected,
                     children.size(),
                     clickhouse_workload.children_per_list);
             }
         }
     };
 
-    validate_group(0);
-    if (clickhouse_workload.metadata_groups > 1)
-        validate_group(clickhouse_workload.metadata_groups - 1);
+    for (size_t group_index = 0; group_index < clickhouse_workload.metadata_groups; ++group_index)
+    {
+        const String group_path = getMetadataGroupPath(root_path, group_index);
+        for (const String & path : {group_path + "/log", group_path + "/churn", group_path + "/hot"})
+            ensure_exists(path);
+        validate_children(group_path + "/blocks", getBlockName);
+        validate_children(group_path + "/replicas/r0/parts", getPartName);
+        validate_children(group_path + "/replicas/r1/parts", getPartName);
+    }
 }
 
 void Runner::shutdownWorkers()
@@ -469,6 +506,14 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
     };
 
     std::deque<InFlightRequest> in_flight;
+    bool session_lost = false;
+
+    auto is_session_fatal = [](Coordination::Error error)
+    {
+        return error == Coordination::Error::ZSESSIONEXPIRED
+            || error == Coordination::Error::ZCONNECTIONLOSS
+            || error == Coordination::Error::ZOPERATIONTIMEOUT;
+    };
 
     auto collect_request = [&](InFlightRequest & in_flight_request)
     {
@@ -480,6 +525,8 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                  && in_flight_request.request->getOpNum() == Coordination::OpNum::Exists))
         {
             error_count.fetch_add(1);
+            if (is_session_fatal(result.error))
+                session_lost = true;
             return;
         }
 
@@ -496,12 +543,19 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
     auto submit_request = [&](
         Coordination::ZooKeeperRequestPtr request,
         bool measured = true,
-        std::optional<std::chrono::steady_clock::time_point> scheduled_at = std::nullopt)
+        std::optional<std::chrono::steady_clock::time_point> scheduled_at = std::nullopt) -> bool
     {
         if (in_flight.size() >= pipeline_depth)
         {
             collect_request(in_flight.front());
             in_flight.pop_front();
+        }
+
+        if (session_lost || shutdown.load())
+        {
+            if (session_lost)
+                shutdownWorkers();
+            return false;
         }
 
         auto promise = std::make_shared<std::promise<RequestResult>>();
@@ -557,12 +611,27 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                     throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported benchmark operation {}", toString(request->getOpNum()));
             }
         }
+        catch (const Exception & exception)
+        {
+            if (is_session_fatal(static_cast<Coordination::Error>(exception.code())))
+            {
+                /// The client finalized the session (e.g. after an operation timeout);
+                /// stop cleanly instead of aborting the whole run without statistics.
+                error_count.fetch_add(1);
+                session_lost = true;
+                shutdownWorkers();
+                return false;
+            }
+            shutdownWorkers();
+            throw;
+        }
         catch (...)
         {
             shutdownWorkers();
             throw;
         }
         in_flight.push_back({std::move(request), std::move(future), measured});
+        return true;
     };
 
     size_t loop_index = 0;
@@ -601,25 +670,37 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                 now = std::chrono::steady_clock::now();
             }
 
+            if (shutdown.load())
+                break;
+
+            auto scheduled_at = next_request_time;
             if (now > next_request_time)
             {
                 auto lag = now - next_request_time;
                 updateAtomicMax(
                     max_schedule_lag_us,
                     static_cast<UInt64>(std::chrono::duration_cast<std::chrono::microseconds>(lag).count()));
-                if (clickhouse_workload.drop_late_requests && lag > request_interval)
+                if (clickhouse_workload.drop_late_requests && lag >= request_interval)
                 {
-                    dropped_request_slots.fetch_add(static_cast<UInt64>(lag / request_interval) - 1, std::memory_order_relaxed);
-                    next_request_time = now;
+                    const auto missed = lag / request_interval;
+                    dropped_request_slots.fetch_add(static_cast<UInt64>(missed), std::memory_order_relaxed);
+                    next_request_time += missed * request_interval;
+                    /// The request below serves the next grid slot late; reset its latency
+                    /// baseline while keeping the schedule aligned to the offered timeline.
+                    scheduled_at = now;
                 }
             }
-            const auto scheduled_at = next_request_time;
             next_request_time += request_interval;
 
             if (shutdown.load())
                 break;
 
             UInt64 request_index = issued_requests.fetch_add(1);
+            auto dispatch = [&](Coordination::ZooKeeperRequestPtr request)
+            {
+                if (!submit_request(std::move(request), true, scheduled_at))
+                    issued_requests.fetch_sub(1, std::memory_order_relaxed);
+            };
             size_t group_index = group_distribution(generator);
             String group_path = getMetadataGroupPath(root_path, group_index);
             bool write_request = workload_distribution(generator) > clickhouse_workload.target_read_qps;
@@ -642,11 +723,11 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                         fmt::format("growth_{}_{:020}", run_token, request_index));
                     request->data = data_rand_fill_str;
                     request->acls = getDefaultACLs();
-                    submit_request(std::move(request), true, scheduled_at);
+                    dispatch(std::move(request));
                     continue;
                 }
 
-                String churn_path = fmt::format("{}/churn/w{}_{}", group_path, thread_idx, request_index);
+                String churn_path = fmt::format("{}/churn/w{}_{}_{}", group_path, run_token, thread_idx, request_index);
                 Coordination::Requests requests;
                 requests.reserve(clickhouse_workload.multi_size);
 
@@ -678,7 +759,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                 remove_request->path = churn_path;
                 requests.emplace_back(std::move(remove_request));
 
-                submit_request(std::make_shared<Coordination::ZooKeeperMultiRequest>(requests, getDefaultACLs()), true, scheduled_at);
+                dispatch(std::make_shared<Coordination::ZooKeeperMultiRequest>(requests, getDefaultACLs()));
             }
             else
             {
@@ -691,7 +772,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                         group_path,
                         replica_distribution(generator),
                         getPartName(child_distribution(generator)));
-                    submit_request(std::move(request), true, scheduled_at);
+                    dispatch(std::move(request));
                 }
                 else if (operation < 98)
                 {
@@ -701,7 +782,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                         request->path = group_path + "/blocks";
                     else
                         request->path = fmt::format("{}/replicas/r{}/parts", group_path, list_index - 1);
-                    submit_request(std::move(request), true, scheduled_at);
+                    dispatch(std::move(request));
                 }
                 else
                 {
@@ -711,7 +792,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                         group_path,
                         replica_distribution(generator),
                         getPartName(child_distribution(generator)));
-                    submit_request(std::move(request), true, scheduled_at);
+                    dispatch(std::move(request));
                 }
             }
         }
@@ -912,17 +993,45 @@ void Runner::runBenchmark()
     LOG_INFO(logger, "All local workers are ready");
     try
     {
-        createEphemeral(zk, fmt::format("{}/{}_{}", ready_path, hostname, getpid()), "ready");
         if (bench_cnt > 1)
         {
+            const String ready_node = fmt::format("{}/{}", ready_path, run_token);
+            const auto rendezvous_timeout = std::chrono::seconds(60);
+            const auto deadline = std::chrono::steady_clock::now() + rendezvous_timeout;
+            bool cleaned_stale = false;
             LOG_INFO(logger, "Wait for {} benchmark clients", bench_cnt);
             while (!shutdown.load())
             {
                 Strings clients;
                 getChildren(zk, ready_path, clients);
-
+                if (!cleaned_stale)
+                {
+                    /// Remove stale ephemerals from killed runs; live peers recreate
+                    /// their own node below if a concurrent cleanup removes it.
+                    for (const auto & client : clients)
+                    {
+                        if (client != run_token)
+                            removeImpl(zk, ready_path + "/" + client);
+                    }
+                    createEphemeral(zk, ready_node, "ready", true);
+                    cleaned_stale = true;
+                    continue;
+                }
+                if (std::find(clients.begin(), clients.end(), run_token) == clients.end())
+                    createEphemeral(zk, ready_node, "ready", true);
                 if (clients.size() >= bench_cnt)
                     break;
+                if (std::chrono::steady_clock::now() >= deadline)
+                {
+                    throw Exception(
+                        ErrorCodes::LOGICAL_ERROR,
+                        "Timed out after {}s waiting for {} benchmark clients on {}: observed {} client(s) [{}]",
+                        static_cast<Int64>(rendezvous_timeout.count()),
+                        bench_cnt,
+                        ready_path,
+                        clients.size(),
+                        toString(clients));
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
@@ -1031,6 +1140,9 @@ std::pair<Coordination::OpNum, size_t> parsePair(const String & pair_str)
     String value_string = pair_str.substr(pos + 1);
     size_t value = 0;
 
+    if (value_string.empty() || value_string[0] == '-')
+        throw po::validation_error(po::validation_error::invalid_option_value, pair_str);
+
     try
     {
         size_t parsed_characters = 0;
@@ -1079,6 +1191,10 @@ Ops parseOps(const Strings & pairs)
     return result;
 }
 
+}
+
+using namespace RK;
+
 int mainEntryRaftKeeperBench(int argc, char ** argv)
 {
     try
@@ -1091,35 +1207,35 @@ int mainEntryRaftKeeperBench(int argc, char ** argv)
         opt_list("help,h", "produce help message");
         opt_list("server,s", po::value<Strings>()->multitoken()->required(), "keeper hosts with port");
         opt_list("bench-path", po::value<String>()->default_value("/bench"), "root path used by the benchmark");
-        opt_list("bench-cnt", po::value<size_t>()->default_value(1), "number of benchmark processes to wait for");
-        opt_list("concurrency,c", po::value<size_t>()->default_value(10), "number of worker threads, default 10");
-        opt_list("pipeline-depth", po::value<size_t>()->default_value(16), "maximum in-flight requests per worker, default 16");
+        opt_list("bench-cnt", po::value<Int64>()->default_value(Int64{1}), "number of benchmark processes to wait for");
+        opt_list("concurrency,c", po::value<Int64>()->default_value(Int64{10}), "number of worker threads, default 10");
+        opt_list("pipeline-depth", po::value<Int64>()->default_value(Int64{16}), "maximum in-flight requests per worker, default 16");
         opt_list(
             "shared-keeper", po::value<bool>()->default_value(true), "control whether multiple threads share a single keeper instance");
-        opt_list("key-size", po::value<size_t>()->default_value(100), "request key (node path) size, default 100 bytes");
-        opt_list("data-size", po::value<size_t>()->default_value(100), "request data (node data) size, default 100 bytes");
-        opt_list("duration-sec", po::value<uint32_t>()->default_value(120), "benchmark duration, default 120 seconds");
+        opt_list("key-size", po::value<Int64>()->default_value(Int64{100}), "request key (node path) size, default 100 bytes");
+        opt_list("data-size", po::value<Int64>()->default_value(Int64{100}), "request data (node data) size, default 100 bytes");
+        opt_list("duration-sec", po::value<Int64>()->default_value(Int64{120}), "benchmark duration, default 120 seconds");
         opt_list("delete-create-node", po::value<bool>()->default_value(false), "clean up generated data nodes after each operation cycle");
         opt_list(
             "clickhouse-rmt-workload", po::value<bool>()->default_value(false), "run the production-like ReplicatedMergeTree workload");
-        opt_list("target-read-qps", po::value<UInt64>()->default_value(30000), "offered read request rate for the ClickHouse workload");
+        opt_list("target-read-qps", po::value<Int64>()->default_value(Int64{30000}), "offered read request rate for the ClickHouse workload");
         opt_list(
-            "target-write-qps", po::value<UInt64>()->default_value(15000), "offered Multi write request rate for the ClickHouse workload");
-        opt_list("target-create-qps", po::value<UInt64>()->default_value(0), "successful creates per second included in target-write-qps");
-        opt_list("metadata-groups", po::value<size_t>()->default_value(1), "number of simulated table/shard metadata trees");
-        opt_list("children-per-list", po::value<size_t>()->default_value(1000), "children under blocks and each replica parts path");
-        opt_list("multi-size", po::value<size_t>()->default_value(5), "subrequests in each ClickHouse workload Multi request");
+            "target-write-qps", po::value<Int64>()->default_value(Int64{15000}), "offered Multi write request rate for the ClickHouse workload");
+        opt_list("target-create-qps", po::value<Int64>()->default_value(Int64{0}), "successful creates per second included in target-write-qps");
+        opt_list("metadata-groups", po::value<Int64>()->default_value(Int64{1}), "number of simulated table/shard metadata trees");
+        opt_list("children-per-list", po::value<Int64>()->default_value(Int64{1000}), "children under blocks and each replica parts path");
+        opt_list("multi-size", po::value<Int64>()->default_value(Int64{5}), "subrequests in each ClickHouse workload Multi request");
         opt_list("workload-root-name", po::value<String>()->default_value(""), "stable root name for reusing an initialized workload tree");
         opt_list("skip-setup", po::value<bool>()->default_value(false), "reuse an existing ClickHouse workload tree");
         opt_list("setup-only", po::value<bool>()->default_value(false), "initialize the ClickHouse workload tree and exit");
         opt_list("drop-late-requests", po::value<bool>()->default_value(true), "drop overdue offered-load slots instead of catching up");
         opt_list(
             "session-timeout-ms",
-            po::value<int32_t>()->default_value(Coordination::DEFAULT_SESSION_TIMEOUT_MS),
+            po::value<Int64>()->default_value(Int64{Coordination::DEFAULT_SESSION_TIMEOUT_MS}),
             "ZooKeeper session timeout in milliseconds");
         opt_list(
             "operation-timeout-ms",
-            po::value<int32_t>()->default_value(Coordination::DEFAULT_OPERATION_TIMEOUT_MS),
+            po::value<Int64>()->default_value(Int64{Coordination::DEFAULT_OPERATION_TIMEOUT_MS}),
             "ZooKeeper operation timeout in milliseconds");
         opt_list(
             "operations",
@@ -1142,29 +1258,56 @@ int mainEntryRaftKeeperBench(int argc, char ** argv)
 
         po::notify(options);
 
-        if (options["bench-cnt"].as<size_t>() == 0)
-            throw po::validation_error(po::validation_error::invalid_option_value, "bench-cnt");
-        if (options["concurrency"].as<size_t>() == 0)
-            throw po::validation_error(po::validation_error::invalid_option_value, "concurrency");
-        if (options["pipeline-depth"].as<size_t>() == 0)
-            throw po::validation_error(po::validation_error::invalid_option_value, "pipeline-depth");
-        if (options["duration-sec"].as<uint32_t>() == 0)
+        const auto read_non_negative = [&](const char * name) -> Int64
+        {
+            const Int64 value = options[name].as<Int64>();
+            if (value < 0)
+                throw po::validation_error(po::validation_error::invalid_option_value, name);
+            return value;
+        };
+        const auto read_positive = [&](const char * name) -> Int64
+        {
+            const Int64 value = read_non_negative(name);
+            if (value == 0)
+                throw po::validation_error(po::validation_error::invalid_option_value, name);
+            return value;
+        };
+
+        const Int64 bench_cnt = read_positive("bench-cnt");
+        const Int64 concurrency = read_positive("concurrency");
+        const Int64 pipeline_depth = read_positive("pipeline-depth");
+        const Int64 key_size = read_non_negative("key-size");
+        const Int64 data_size = read_non_negative("data-size");
+        const Int64 duration_sec = read_positive("duration-sec");
+        if (duration_sec > std::numeric_limits<uint32_t>::max())
             throw po::validation_error(po::validation_error::invalid_option_value, "duration-sec");
+        const Int64 target_read_qps = read_non_negative("target-read-qps");
+        const Int64 target_write_qps = read_non_negative("target-write-qps");
+        const Int64 target_create_qps = read_non_negative("target-create-qps");
+        const Int64 metadata_groups = read_non_negative("metadata-groups");
+        const Int64 children_per_list = read_non_negative("children-per-list");
+        const Int64 multi_size = read_non_negative("multi-size");
+        const Int64 session_timeout_ms = read_positive("session-timeout-ms");
+        const Int64 operation_timeout_ms = read_positive("operation-timeout-ms");
+        if (operation_timeout_ms > session_timeout_ms || session_timeout_ms > std::numeric_limits<int32_t>::max())
+        {
+            throw po::validation_error(po::validation_error::invalid_option_value, "operation-timeout-ms/session-timeout-ms");
+        }
 
         ClickHouseWorkloadOptions clickhouse_workload{
             .enabled = options["clickhouse-rmt-workload"].as<bool>(),
-            .target_read_qps = options["target-read-qps"].as<UInt64>(),
-            .target_write_qps = options["target-write-qps"].as<UInt64>(),
-            .target_create_qps = options["target-create-qps"].as<UInt64>(),
-            .metadata_groups = options["metadata-groups"].as<size_t>(),
-            .children_per_list = options["children-per-list"].as<size_t>(),
-            .multi_size = options["multi-size"].as<size_t>(),
+            .target_read_qps = static_cast<UInt64>(target_read_qps),
+            .target_write_qps = static_cast<UInt64>(target_write_qps),
+            .target_create_qps = static_cast<UInt64>(target_create_qps),
+            .metadata_groups = static_cast<size_t>(metadata_groups),
+            .children_per_list = static_cast<size_t>(children_per_list),
+            .multi_size = static_cast<size_t>(multi_size),
             .root_name = options["workload-root-name"].as<String>(),
             .skip_setup = options["skip-setup"].as<bool>(),
             .setup_only = options["setup-only"].as<bool>(),
             .drop_late_requests = options["drop-late-requests"].as<bool>(),
-            .session_timeout_ms = options["session-timeout-ms"].as<int32_t>(),
-            .operation_timeout_ms = options["operation-timeout-ms"].as<int32_t>(),
+            .session_timeout_ms = static_cast<int32_t>(session_timeout_ms),
+            .operation_timeout_ms = static_cast<int32_t>(operation_timeout_ms),
         };
         if (clickhouse_workload.enabled)
         {
@@ -1182,10 +1325,25 @@ int mainEntryRaftKeeperBench(int argc, char ** argv)
                 throw po::validation_error(po::validation_error::invalid_option_value, "workload-root-name");
             if (clickhouse_workload.setup_only && (clickhouse_workload.skip_setup || clickhouse_workload.root_name.empty()))
                 throw po::validation_error(po::validation_error::invalid_option_value, "setup-only");
-            if (clickhouse_workload.operation_timeout_ms <= 0
-                || clickhouse_workload.operation_timeout_ms > clickhouse_workload.session_timeout_ms)
+        }
+        else
+        {
+            static constexpr const char * clickhouse_only_options[] = {
+                "target-read-qps",
+                "target-write-qps",
+                "target-create-qps",
+                "metadata-groups",
+                "children-per-list",
+                "multi-size",
+                "workload-root-name",
+                "skip-setup",
+                "setup-only",
+                "drop-late-requests",
+            };
+            for (const char * option_name : clickhouse_only_options)
             {
-                throw po::validation_error(po::validation_error::invalid_option_value, "operation-timeout-ms/session-timeout-ms");
+                if (options.count(option_name) && !options[option_name].defaulted())
+                    throw po::validation_error(po::validation_error::invalid_option_value, option_name);
             }
         }
 
@@ -1194,13 +1352,13 @@ int mainEntryRaftKeeperBench(int argc, char ** argv)
         Runner runner(
             options["server"].as<Strings>(),
             options["bench-path"].as<String>(),
-            options["bench-cnt"].as<size_t>(),
-            options["concurrency"].as<size_t>(),
-            options["pipeline-depth"].as<size_t>(),
+            static_cast<size_t>(bench_cnt),
+            static_cast<size_t>(concurrency),
+            static_cast<size_t>(pipeline_depth),
             options["shared-keeper"].as<bool>(),
-            options["key-size"].as<size_t>(),
-            options["data-size"].as<size_t>(),
-            options["duration-sec"].as<uint32_t>(),
+            static_cast<size_t>(key_size),
+            static_cast<size_t>(data_size),
+            static_cast<uint32_t>(duration_sec),
             options["delete-create-node"].as<bool>(),
             ops,
             clickhouse_workload);

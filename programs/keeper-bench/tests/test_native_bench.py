@@ -76,22 +76,25 @@ class NativeBenchmarkTests(unittest.TestCase):
                 process.kill()
                 process.wait()
 
-    def benchmark(self, *arguments):
-        return subprocess.run(
-            [
-                self.binary, "keeper-bench", "--server", self.endpoint,
-                "--concurrency", "1", "--pipeline-depth", "1", "--duration-sec", "1",
+    def benchmark(self, *arguments, clickhouse=True):
+        command = [
+            self.binary, "keeper-bench", "--server", self.endpoint,
+            "--concurrency", "1", "--pipeline-depth", "1", "--duration-sec", "1",
+        ]
+        if clickhouse:
+            command += [
+                "--clickhouse-rmt-workload", "true",
                 "--metadata-groups", "1", "--children-per-list", "3",
                 "--target-read-qps", "2000", "--target-write-qps", "0",
-                *arguments,
-            ],
+            ]
+        command += list(arguments)
+        return subprocess.run(
+            command,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30,
         )
 
     def test_setup_resumes_after_partial_initialization(self):
-        result = self.benchmark(
-            "--clickhouse-rmt-workload", "true", "--workload-root-name", "resume", "--setup-only", "true",
-        )
+        result = self.benchmark("--workload-root-name", "resume", "--setup-only", "true")
         self.assertEqual(result.returncode, 0, result.stdout)
 
         from kazoo.client import KazooClient
@@ -102,32 +105,29 @@ class NativeBenchmarkTests(unittest.TestCase):
         self.addCleanup(client.stop)
         client.delete("/bench/resume/rmt/table_shard_0000/replicas/r0/parts/part_000000000000000000000000000000000000")
 
-        result = self.benchmark(
-            "--clickhouse-rmt-workload", "true", "--workload-root-name", "resume", "--setup-only", "true",
-        )
+        result = self.benchmark("--workload-root-name", "resume", "--setup-only", "true")
         self.assertEqual(result.returncode, 0, result.stdout)
 
-        result = self.benchmark(
-            "--clickhouse-rmt-workload", "true", "--workload-root-name", "resume", "--skip-setup", "true",
-        )
+        result = self.benchmark("--workload-root-name", "resume", "--skip-setup", "true")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("errors:0", result.stdout)
 
     def test_generic_list_reports_its_wire_opcode(self):
-        result = self.benchmark("--clickhouse-rmt-workload", "false", "--operations", "create:1", "list:1")
+        result = self.benchmark("--operations", "create:1", "list:1", clickhouse=False)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("ops: Create:1 List:1", result.stdout)
         self.assertNotIn("SimpleList", result.stdout)
 
+    def test_generic_rejects_clickhouse_only_options(self):
+        result = self.benchmark("--target-read-qps", "100", clickhouse=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Bad arguments", result.stdout)
+
     def test_offered_qps_excludes_inflight_drain(self):
-        result = self.benchmark(
-            "--clickhouse-rmt-workload", "true", "--workload-root-name", "drain", "--skip-setup", "true",
-        )
+        result = self.benchmark("--workload-root-name", "drain", "--skip-setup", "true")
         self.assertNotEqual(result.returncode, 0)
 
-        result = self.benchmark(
-            "--clickhouse-rmt-workload", "true", "--workload-root-name", "drain", "--setup-only", "true",
-        )
+        result = self.benchmark("--workload-root-name", "drain", "--setup-only", "true")
         self.assertEqual(result.returncode, 0, result.stdout)
 
         process = subprocess.Popen(
