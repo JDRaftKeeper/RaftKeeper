@@ -48,7 +48,9 @@ explicit `--root-name` to skip prefill for repeated A/B tests. Add
 `--drop-late-requests` when a capacity test should shed overdue offered load
 instead of modeling production backlog. If you override `--duration` below the
 profile's `snapshot_at`, set `--snapshot-at` below the new duration or pass a
-negative value to disable the snapshot.
+negative value to disable the snapshot. `bench.py` sends `srst` to every
+endpoint before sampling by default, which clears all Keeper statistics
+counters; pass `--no-reset-stats` to disable this on shared clusters.
 
 ```bash
 ./build/programs/raftkeeper keeper-bench \

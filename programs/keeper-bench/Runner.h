@@ -28,7 +28,7 @@ struct ClickHouseWorkloadOptions
     UInt64 target_create_qps = 0;
     size_t metadata_groups = 1;
     size_t children_per_list = 1000;
-    size_t multi_size = 4;
+    size_t multi_size = 5;
     String root_name;
     bool skip_setup = false;
     bool setup_only = false;

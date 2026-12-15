@@ -119,17 +119,24 @@ def sample_row(endpoint, host, port, started, metrics, error):
     }
 
 
+def snapshot_completion_status(host, port, requested_index):
+    """Return (completed, error) using lgif only; independent of mntr availability."""
+    try:
+        # A counter increment may belong to an automatic snapshot. Verify the
+        # index returned by csnp on the same endpoint, even after demotion.
+        log_info = dict(
+            line.split("\t", 1) for line in send_four_letter(host, port, "lgif").splitlines() if "\t" in line
+        )
+        return int(log_info["last_snapshot_idx"]) >= requested_index, ""
+    except Exception as exception:
+        return False, repr(exception)
+
+
 def wait_for_snapshot_completion(writer, output, endpoint, host, port, requested_index, started, deadline=None):
     deadline = time.monotonic() + SNAPSHOT_COMPLETION_TIMEOUT if deadline is None else deadline
     while True:
-        completed = False
+        completed, completion_error = snapshot_completion_status(host, port, requested_index)
         try:
-            # A counter increment may belong to an automatic snapshot. Verify the
-            # index returned by csnp on the same endpoint, even after demotion.
-            log_info = dict(
-                line.split("\t", 1) for line in send_four_letter(host, port, "lgif").splitlines() if "\t" in line
-            )
-            completed = int(log_info["last_snapshot_idx"]) >= requested_index
             metrics = read_metrics(host, port)
             error = ""
         except Exception as exception:
@@ -137,12 +144,12 @@ def wait_for_snapshot_completion(writer, output, endpoint, host, port, requested
             error = repr(exception)
         writer.writerow(sample_row(endpoint, host, port, started, metrics, error))
         output.flush()
-        if completed and not error:
+        if completed:
             return
         if time.monotonic() >= deadline:
             raise TimeoutError(
                 f"Snapshot index {requested_index} on {endpoint} did not complete within "
-                f"{SNAPSHOT_COMPLETION_TIMEOUT:.0f} seconds; last error: {error or 'none'}"
+                f"{SNAPSHOT_COMPLETION_TIMEOUT:.0f} seconds; last error: {completion_error or error or 'none'}"
             )
         time.sleep(1.0)
 
@@ -219,25 +226,29 @@ def monitor(args, stop_event=None):
             if snapshot_thread is not None and not snapshot_thread.is_alive() and "error" in snapshot_result:
                 raise RuntimeError(snapshot_result["error"])
 
+            if stop_event is not None and stop_event.is_set():
+                break
+
             if (
                 snapshot_thread is not None
                 and not snapshot_thread.is_alive()
                 and "response" in snapshot_result
                 and not snapshot_verified
-                and snapshot_requested_at is not None
-                and time.monotonic() >= snapshot_requested_at + SNAPSHOT_COMPLETION_TIMEOUT
             ):
-                wait_for_snapshot_completion(
-                    writer,
-                    output,
-                    snapshot_endpoint,
-                    snapshot_host,
-                    snapshot_port,
-                    int(snapshot_result["response"]),
-                    started,
-                    deadline=snapshot_requested_at + SNAPSHOT_COMPLETION_TIMEOUT,
+                requested_index = int(snapshot_result["response"])
+                completed, completion_error = snapshot_completion_status(
+                    snapshot_host, snapshot_port, requested_index
                 )
-                snapshot_verified = True
+                if completed:
+                    snapshot_verified = True
+                elif (
+                    snapshot_requested_at is not None
+                    and time.monotonic() >= snapshot_requested_at + SNAPSHOT_COMPLETION_TIMEOUT
+                ):
+                    raise TimeoutError(
+                        f"Snapshot index {requested_index} on {snapshot_endpoint} did not complete within "
+                        f"{SNAPSHOT_COMPLETION_TIMEOUT:.0f} seconds; last error: {completion_error or 'none'}"
+                    )
 
             next_sample += args.interval
             now = time.monotonic()
@@ -253,7 +264,6 @@ def monitor(args, stop_event=None):
         # csnp only schedules the snapshot; keep sampling until it actually completes
         if snapshot_thread:
             snapshot_thread.join(timeout=130)
-            print(f"snapshot_result={snapshot_result}")
             if snapshot_thread.is_alive():
                 raise TimeoutError("Snapshot request did not finish within 130 seconds")
             if "error" in snapshot_result:

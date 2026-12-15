@@ -890,6 +890,7 @@ void Runner::runBenchmark()
 {
     auto zk = getConnection();
 
+    String ops_description = clickhouse_workload.enabled ? String("clickhouse-rmt-workload") : toString(ops);
     String bench_info = fmt::format(
         "Run Keeper Benchmark with keeper server: {}, bench_path: {}, bench_cnt: {}, concurrency: {}, pipeline_depth: {}, "
         "duration_sec: {}, key_size: {}, data_size: {}, delete_node: {}, clickhouse_rmt: {}, target_read_qps: {}, target_write_qps: {}, "
@@ -917,7 +918,7 @@ void Runner::runBenchmark()
         clickhouse_workload.drop_late_requests,
         clickhouse_workload.operation_timeout_ms,
         clickhouse_workload.session_timeout_ms,
-        toString(ops));
+        ops_description);
     LOG_INFO(logger, bench_info);
 
     createIfNotExists(zk, bench_path, toString(bench_cnt));
@@ -1083,7 +1084,7 @@ void Runner::runBenchmark()
         elapsed_seconds,
         key_size,
         data_size,
-        toString(ops));
+        ops_description);
 
 
     auto all_report = toString(stat.report());

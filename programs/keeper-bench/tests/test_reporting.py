@@ -413,6 +413,32 @@ class SnapshotMonitorTests(unittest.TestCase):
             )
         sleep.assert_not_called()
 
+    @patch.object(monitor_keeper.time, "sleep")
+    @patch.object(monitor_keeper, "send_four_letter", return_value="last_snapshot_idx\t201\n")
+    @patch.object(monitor_keeper, "read_metrics", side_effect=OSError("mntr unavailable"))
+    def test_completed_snapshot_succeeds_when_mntr_fails(self, metrics, command, sleep):
+        output = io.StringIO()
+        writer = csv.DictWriter(output, fieldnames=["timestamp", "elapsed_seconds", "host", "error", *monitor_keeper.METRICS])
+        monitor_keeper.wait_for_snapshot_completion(writer, output, "a:2181", "a", 2181, 200, 0)
+        sleep.assert_not_called()
+
+    @patch.object(monitor_keeper, "wait_for_snapshot_completion")
+    @patch.object(monitor_keeper, "send_four_letter", return_value="last_snapshot_idx\t5\n")
+    @patch.object(monitor_keeper, "trigger_snapshot")
+    @patch.object(monitor_keeper, "read_metrics", return_value={"zk_server_state": "standalone"})
+    def test_snapshot_verified_as_soon_as_trigger_returns(self, metrics, trigger, command, wait):
+        def fake_trigger(host, port, result):
+            result["response"] = "5"
+
+        trigger.side_effect = fake_trigger
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                servers=["a:2181"], reset_stats=False, duration=0.2, interval=0.01,
+                snapshot_at=0, snapshot_server=None, output=str(Path(directory) / "m.csv"),
+            )
+            monitor_keeper.monitor(args)
+        wait.assert_not_called()
+
     @patch.object(monitor_keeper, "SNAPSHOT_COMPLETION_TIMEOUT", 0)
     @patch.object(monitor_keeper, "send_four_letter", return_value="last_snapshot_idx\t1\n")
     @patch.object(monitor_keeper, "trigger_snapshot")

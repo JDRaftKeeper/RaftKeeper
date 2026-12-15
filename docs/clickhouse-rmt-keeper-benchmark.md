@@ -2,7 +2,7 @@
 
 ## Production profile
 
-Source: `LFRH_CK_Pub_490`, Asia/Shanghai, 2026-09-14 02:00:00 through
+Source: a production ClickHouse cluster, Asia/Shanghai, 2026-09-14 02:00:00 through
 2026-09-14 10:00:00.
 
 - 113 shards, two replicas, and 226 Keeper sessions distributed 77/71/78.
