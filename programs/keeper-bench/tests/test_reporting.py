@@ -363,7 +363,7 @@ class SnapshotMonitorTests(unittest.TestCase):
         command.side_effect = schedule_snapshot
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(
-                servers=["a:2181"], reset_stats=False, duration=1, interval=0,
+                servers=["a:2181"], reset_stats=False, duration=1, interval=0.01,
                 snapshot_at=0, snapshot_server=None, output=str(Path(directory) / "metrics.csv"),
             )
             monitor_keeper.monitor(args, stop_event)
@@ -400,6 +400,43 @@ class SnapshotMonitorTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             monitor_keeper.monitor(args)
+
+    def test_non_positive_interval_rejected(self):
+        for interval in (0, -1):
+            args = SimpleNamespace(
+                servers=["a:2181"], reset_stats=False, duration=5, interval=interval,
+                snapshot_at=None, snapshot_server=None, output="unused.csv",
+            )
+            with self.assertRaises(ValueError):
+                monitor_keeper.monitor(args)
+
+    def test_cli_rejects_non_positive_interval(self):
+        with patch.object(
+            sys, "argv",
+            ["monitor_keeper.py", "--servers", "a:2181", "--duration", "5", "--interval", "0", "--output", "unused.csv"],
+        ), self.assertRaises(SystemExit) as context:
+            monitor_keeper.main()
+        self.assertEqual(context.exception.code, 2)
+
+    @patch.object(monitor_keeper, "wait_for_snapshot_completion")
+    @patch.object(monitor_keeper, "trigger_snapshot")
+    @patch.object(monitor_keeper, "read_metrics", return_value={"zk_server_state": "standalone"})
+    def test_coarse_interval_still_triggers_snapshot(self, metrics, trigger, wait):
+        stop_event = threading.Event()
+
+        def fake_trigger(host, port, result):
+            result["response"] = "2"
+            stop_event.set()
+
+        trigger.side_effect = fake_trigger
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                servers=["a:2181"], reset_stats=False, duration=0.15, interval=1.0,
+                snapshot_at=0.05, snapshot_server=None, output=str(Path(directory) / "m.csv"),
+            )
+            monitor_keeper.monitor(args, stop_event)
+        trigger.assert_called_once()
+        wait.assert_called_once()
 
     @patch.object(monitor_keeper.time, "sleep")
     @patch.object(monitor_keeper, "send_four_letter", return_value="last_snapshot_idx\t1\n")

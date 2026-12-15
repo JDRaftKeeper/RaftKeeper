@@ -155,6 +155,8 @@ def wait_for_snapshot_completion(writer, output, endpoint, host, port, requested
 
 
 def monitor(args, stop_event=None):
+    if args.interval <= 0:
+        raise ValueError("--interval must be positive")
     if args.snapshot_at is not None and args.snapshot_at >= args.duration:
         raise ValueError("--snapshot-at must be less than --duration")
 
@@ -177,9 +179,12 @@ def monitor(args, stop_event=None):
     next_sample = started
     snapshot_thread = None
     snapshot_endpoint = None
+    snapshot_host = None
+    snapshot_port = None
     snapshot_requested_at = None
     snapshot_verified = False
     snapshot_result = {}
+    last_samples = []
 
     with open(args.output, "w", newline="", encoding="utf-8") as output:
         writer = csv.DictWriter(output, fieldnames=fieldnames)
@@ -188,28 +193,36 @@ def monitor(args, stop_event=None):
         while True:
             now = time.monotonic()
             elapsed = now - started
-            if elapsed > args.duration or (stop_event is not None and stop_event.is_set()):
+            if elapsed >= args.duration or (stop_event is not None and stop_event.is_set()):
                 break
 
-            samples = []
-            for endpoint, host, port in servers:
-                metrics = {}
-                error = ""
-                try:
-                    metrics = read_metrics(host, port)
-                except Exception as exception:
-                    error = repr(exception)
-                samples.append(sample_row(endpoint, host, port, started, metrics, error))
+            if now >= next_sample:
+                samples = []
+                for endpoint, host, port in servers:
+                    metrics = {}
+                    error = ""
+                    try:
+                        metrics = read_metrics(host, port)
+                    except Exception as exception:
+                        error = repr(exception)
+                    samples.append(sample_row(endpoint, host, port, started, metrics, error))
 
-            writer.writerows(samples)
-            output.flush()
+                writer.writerows(samples)
+                output.flush()
+                last_samples = samples
+                next_sample += args.interval
+                now = time.monotonic()
+                if next_sample <= now:
+                    # Skip missed intervals instead of emitting a catch-up burst of samples.
+                    next_sample = now + args.interval
 
+            elapsed = time.monotonic() - started
             if args.snapshot_at is not None and snapshot_thread is None and elapsed >= args.snapshot_at:
                 if snapshot_server:
                     snapshot_endpoint = snapshot_server
                 else:
                     leader = next(
-                        (row for row in samples if row.get("zk_server_state") in ("leader", "standalone")), None
+                        (row for row in last_samples if row.get("zk_server_state") in ("leader", "standalone")), None
                     )
                     if leader is not None:
                         snapshot_endpoint = leader["host"]
@@ -250,12 +263,19 @@ def monitor(args, stop_event=None):
                         f"{SNAPSHOT_COMPLETION_TIMEOUT:.0f} seconds; last error: {completion_error or 'none'}"
                     )
 
-            next_sample += args.interval
             now = time.monotonic()
-            if next_sample <= now:
-                # Skip missed intervals instead of emitting a catch-up burst of samples.
-                next_sample = now + args.interval
-            wait_seconds = next_sample - now
+            elapsed = now - started
+            if elapsed >= args.duration or (stop_event is not None and stop_event.is_set()):
+                break
+            wake_time = next_sample
+            end_time = started + args.duration
+            if now < end_time < wake_time:
+                wake_time = end_time
+            if args.snapshot_at is not None and snapshot_thread is None:
+                snapshot_due_time = started + args.snapshot_at
+                if now < snapshot_due_time < wake_time:
+                    wake_time = snapshot_due_time
+            wait_seconds = max(0.0, wake_time - now)
             if stop_event is None:
                 time.sleep(wait_seconds)
             elif stop_event.wait(wait_seconds):
@@ -404,6 +424,9 @@ def main():
     parser.add_argument("--start-marker", default="Run benchmark for", help="Output marker that starts metric sampling")
     parser.add_argument("benchmark_command", nargs=argparse.REMAINDER, help="Benchmark command after --")
     args = parser.parse_args()
+
+    if args.interval <= 0:
+        parser.error("--interval must be positive")
 
     if args.benchmark_command:
         return run_benchmark(args)
