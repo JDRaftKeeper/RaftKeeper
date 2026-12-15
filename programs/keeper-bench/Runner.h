@@ -157,6 +157,8 @@ private:
     std::atomic<Int64> benchmark_start_ns{0};
     std::atomic<UInt64> dropped_request_slots{0};
     std::atomic<UInt64> max_schedule_lag_us{0};
+    std::atomic<bool> session_failed{false};
+    std::atomic<Int64> offered_end_ns{0};
     std::condition_variable shutdown_cv;
     std::mutex shutdown_mutex;
     String hostname;

@@ -526,7 +526,10 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
         {
             error_count.fetch_add(1);
             if (is_session_fatal(result.error))
+            {
                 session_lost = true;
+                session_failed.store(true, std::memory_order_relaxed);
+            }
             return;
         }
 
@@ -619,6 +622,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                 /// stop cleanly instead of aborting the whole run without statistics.
                 error_count.fetch_add(1);
                 session_lost = true;
+                session_failed.store(true, std::memory_order_relaxed);
                 shutdownWorkers();
                 return false;
             }
@@ -699,7 +703,29 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
             auto dispatch = [&](Coordination::ZooKeeperRequestPtr request)
             {
                 if (!submit_request(std::move(request), true, scheduled_at))
+                {
                     issued_requests.fetch_sub(1, std::memory_order_relaxed);
+                    if (clickhouse_workload.drop_late_requests)
+                    {
+                        const Int64 end_ns = offered_end_ns.load(std::memory_order_relaxed);
+                        if (end_ns > 0)
+                        {
+                            const auto end_time = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(end_ns));
+                            if (end_time > scheduled_at)
+                            {
+                                const auto gap = end_time - scheduled_at;
+                                const auto gap_ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(gap).count();
+                                const auto interval_ticks
+                                    = std::chrono::duration_cast<std::chrono::nanoseconds>(request_interval).count();
+                                const auto missed = (gap_ticks + interval_ticks - 1) / interval_ticks;
+                                dropped_request_slots.fetch_add(static_cast<UInt64>(missed), std::memory_order_relaxed);
+                                updateAtomicMax(
+                                    max_schedule_lag_us,
+                                    static_cast<UInt64>(std::chrono::duration_cast<std::chrono::microseconds>(gap).count()));
+                            }
+                        }
+                    }
+                }
             };
             size_t group_index = group_distribution(generator);
             String group_path = getMetadataGroupPath(root_path, group_index);
@@ -955,7 +981,10 @@ void Runner::runBenchmark()
         if (!shared_keeper)
         {
             std::vector<std::shared_ptr<Coordination::ZooKeeper>> zks(concurrency);
-            for (size_t i = 0; i < concurrency; ++i)
+            /// Reuse the main session for worker 0 so the workload creates exactly
+            /// `concurrency` sessions rather than concurrency + 1.
+            zks[0] = zk;
+            for (size_t i = 1; i < concurrency; ++i)
             {
                 zks[i] = getConnection();
             }
@@ -1067,6 +1096,8 @@ void Runner::runBenchmark()
     const auto offered_seconds = benchmark_watch.elapsedSeconds();
     /// Draining in-flight requests and writing results must not dilute offered QPS.
     benchmark_watch.stop();
+    offered_end_ns.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     shutdownWorkers();
 
     pool->wait();
@@ -1122,6 +1153,9 @@ void Runner::runBenchmark()
     createOrSet(zk, fmt::format("{}/all", root_path), all_report);
     createOrSet(zk, fmt::format("{}/read", root_path), read_report);
     createOrSet(zk, fmt::format("{}/write", root_path), write_report);
+
+    if (session_failed.load(std::memory_order_relaxed))
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "Benchmark stopped early after ZooKeeper session/session-timeout error");
 }
 
 

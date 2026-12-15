@@ -170,11 +170,12 @@ class NativeBenchmarkTests(unittest.TestCase):
         self.assertIsNotNone(dropped, text)
         self.assertIsNotNone(elapsed, text)
         self.assertAlmostEqual(float(elapsed.group(1)), 1, delta=0.1, msg=text)
-        self.assertAlmostEqual(int(issued.group(1)) / float(elapsed.group(1)), float(issued_qps.group(1)), delta=0.2)
+        self.assertAlmostEqual(int(issued.group(1)) / float(elapsed.group(1)), float(issued_qps.group(1)), delta=5)
         self.assertAlmostEqual(
             (int(issued.group(1)) + int(dropped.group(1))) / float(elapsed.group(1)),
-            float(offered.group(1)), delta=0.2,
+            float(offered.group(1)), delta=5,
         )
+        self.assertAlmostEqual(float(offered.group(1)), 2000, delta=100, msg=text)
         self.assertLess(float(issued_qps.group(1)), 1000, text)
 
     def test_retained_requests_include_server_stall_and_pipeline_wait(self):

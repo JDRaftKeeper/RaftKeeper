@@ -44,6 +44,8 @@ METRICS = (
 
 
 SNAPSHOT_COMPLETION_TIMEOUT = 300.0
+SNAPSHOT_CHECK_INTERVAL = 1.0
+SNAPSHOT_TRIGGER_POLL_INTERVAL = 0.05
 
 
 def send_four_letter(host, port, command, timeout=5):
@@ -157,8 +159,14 @@ def wait_for_snapshot_completion(writer, output, endpoint, host, port, requested
 def monitor(args, stop_event=None):
     if args.interval <= 0:
         raise ValueError("--interval must be positive")
-    if args.snapshot_at is not None and args.snapshot_at >= args.duration:
-        raise ValueError("--snapshot-at must be less than --duration")
+    if args.duration <= 0:
+        raise ValueError("--duration must be positive")
+    snapshot_at = args.snapshot_at
+    if snapshot_at is not None:
+        if snapshot_at < 0:
+            snapshot_at = None
+        elif snapshot_at >= args.duration:
+            raise ValueError("--snapshot-at must be less than --duration")
 
     servers = [(value, *parse_server(value)) for value in args.servers]
     snapshot_server = args.snapshot_server
@@ -171,8 +179,10 @@ def monitor(args, stop_event=None):
         else:
             servers.append((snapshot_server, *parse_server(snapshot_server)))
     if args.reset_stats:
-        for _, host, port in servers:
-            send_four_letter(host, port, "srst")
+        for endpoint, host, port in servers:
+            response = send_four_letter(host, port, "srst")
+            if not response.strip():
+                raise RuntimeError(f"Stat reset failed on {endpoint}: srst is not enabled")
 
     fieldnames = ["timestamp", "elapsed_seconds", "host", "error", *METRICS]
     started = time.monotonic()
@@ -183,6 +193,7 @@ def monitor(args, stop_event=None):
     snapshot_port = None
     snapshot_requested_at = None
     snapshot_verified = False
+    next_snapshot_check = None
     snapshot_result = {}
     last_samples = []
 
@@ -217,7 +228,7 @@ def monitor(args, stop_event=None):
                     next_sample = now + args.interval
 
             elapsed = time.monotonic() - started
-            if args.snapshot_at is not None and snapshot_thread is None and elapsed >= args.snapshot_at:
+            if snapshot_at is not None and snapshot_thread is None and elapsed >= snapshot_at:
                 if snapshot_server:
                     snapshot_endpoint = snapshot_server
                 else:
@@ -229,6 +240,7 @@ def monitor(args, stop_event=None):
                 if snapshot_endpoint is not None:
                     snapshot_host, snapshot_port = parse_server(snapshot_endpoint)
                     snapshot_requested_at = time.monotonic()
+                    next_snapshot_check = snapshot_requested_at
                     snapshot_thread = threading.Thread(
                         target=trigger_snapshot,
                         args=(snapshot_host, snapshot_port, snapshot_result),
@@ -242,26 +254,43 @@ def monitor(args, stop_event=None):
             if stop_event is not None and stop_event.is_set():
                 break
 
+            now_check = time.monotonic()
             if (
                 snapshot_thread is not None
-                and not snapshot_thread.is_alive()
-                and "response" in snapshot_result
                 and not snapshot_verified
+                and next_snapshot_check is not None
+                and now_check >= next_snapshot_check
             ):
-                requested_index = int(snapshot_result["response"])
-                completed, completion_error = snapshot_completion_status(
-                    snapshot_host, snapshot_port, requested_index
+                deadline = (
+                    snapshot_requested_at + SNAPSHOT_COMPLETION_TIMEOUT
+                    if snapshot_requested_at is not None
+                    else None
                 )
-                if completed:
-                    snapshot_verified = True
-                elif (
-                    snapshot_requested_at is not None
-                    and time.monotonic() >= snapshot_requested_at + SNAPSHOT_COMPLETION_TIMEOUT
-                ):
-                    raise TimeoutError(
-                        f"Snapshot index {requested_index} on {snapshot_endpoint} did not complete within "
-                        f"{SNAPSHOT_COMPLETION_TIMEOUT:.0f} seconds; last error: {completion_error or 'none'}"
+                if snapshot_thread.is_alive():
+                    if deadline is not None and now_check >= deadline:
+                        raise TimeoutError("Snapshot request did not finish within the snapshot timeout")
+                    next_snapshot_check = now_check + SNAPSHOT_TRIGGER_POLL_INTERVAL
+                elif "error" in snapshot_result:
+                    raise RuntimeError(snapshot_result["error"])
+                elif "response" in snapshot_result:
+                    requested_index = int(snapshot_result["response"])
+                    completed, completion_error = snapshot_completion_status(
+                        snapshot_host, snapshot_port, requested_index
                     )
+                    if completed:
+                        snapshot_verified = True
+                        next_snapshot_check = None
+                    elif deadline is not None and now_check >= deadline:
+                        raise TimeoutError(
+                            f"Snapshot index {requested_index} on {snapshot_endpoint} did not complete within "
+                            f"{SNAPSHOT_COMPLETION_TIMEOUT:.0f} seconds; last error: {completion_error or 'none'}"
+                        )
+                    else:
+                        next_snapshot_check = now_check + SNAPSHOT_CHECK_INTERVAL
+                else:
+                    next_snapshot_check = now_check + SNAPSHOT_TRIGGER_POLL_INTERVAL
+                if next_snapshot_check is not None and deadline is not None:
+                    next_snapshot_check = min(next_snapshot_check, deadline)
 
             now = time.monotonic()
             elapsed = now - started
@@ -271,10 +300,17 @@ def monitor(args, stop_event=None):
             end_time = started + args.duration
             if now < end_time < wake_time:
                 wake_time = end_time
-            if args.snapshot_at is not None and snapshot_thread is None:
-                snapshot_due_time = started + args.snapshot_at
+            if snapshot_at is not None and snapshot_thread is None:
+                snapshot_due_time = started + snapshot_at
                 if now < snapshot_due_time < wake_time:
                     wake_time = snapshot_due_time
+            if (
+                snapshot_thread is not None
+                and not snapshot_verified
+                and next_snapshot_check is not None
+                and now < next_snapshot_check < wake_time
+            ):
+                wake_time = next_snapshot_check
             wait_seconds = max(0.0, wake_time - now)
             if stop_event is None:
                 time.sleep(wait_seconds)
@@ -300,7 +336,7 @@ def monitor(args, stop_event=None):
                     started,
                     deadline=requested_at + SNAPSHOT_COMPLETION_TIMEOUT,
                 )
-    if snapshot_thread is None and args.snapshot_at is not None:
+    if snapshot_thread is None and snapshot_at is not None:
         # A benchmark that ends early (or fails) before the scheduled snapshot is not a
         # monitoring failure; there is simply nothing to verify.
         if stop_event is None or not stop_event.is_set():
@@ -427,6 +463,8 @@ def main():
 
     if args.interval <= 0:
         parser.error("--interval must be positive")
+    if args.duration <= 0:
+        parser.error("--duration must be positive")
 
     if args.benchmark_command:
         return run_benchmark(args)

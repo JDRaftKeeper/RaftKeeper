@@ -421,6 +421,8 @@ def main():
         return value
 
     require_positive("--duration", resolved["duration"])
+    if resolved["duration"] > 2**32 - 1:
+        parser.error("--duration must not exceed 4294967295")
     require_positive("--concurrency", resolved["concurrency"])
     require_positive("--pipeline-depth", resolved["pipeline_depth"])
     require_non_negative("--read-qps", resolved["read_qps"])
@@ -437,6 +439,8 @@ def main():
     require_positive("--monitor-interval", args.monitor_interval)
     require_positive("--operation-timeout-ms", args.operation_timeout_ms)
     require_positive("--session-timeout-ms", args.session_timeout_ms)
+    if args.session_timeout_ms > 2**31 - 1:
+        parser.error("--session-timeout-ms must not exceed 2147483647")
     if args.operation_timeout_ms > args.session_timeout_ms:
         parser.error("--operation-timeout-ms must not exceed --session-timeout-ms")
 

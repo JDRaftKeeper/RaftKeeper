@@ -410,6 +410,55 @@ class SnapshotMonitorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 monitor_keeper.monitor(args)
 
+    def test_non_positive_duration_rejected(self):
+        args = SimpleNamespace(
+            servers=["a:2181"], reset_stats=False, duration=0, interval=1,
+            snapshot_at=None, snapshot_server=None, output="unused.csv",
+        )
+        with self.assertRaises(ValueError):
+            monitor_keeper.monitor(args)
+
+    def test_negative_snapshot_at_disables_snapshot(self):
+        with patch.object(monitor_keeper, "trigger_snapshot") as trigger, \
+             patch.object(monitor_keeper, "read_metrics", return_value={"zk_server_state": "standalone"}):
+            with tempfile.TemporaryDirectory() as directory:
+                args = SimpleNamespace(
+                    servers=["a:2181"], reset_stats=False, duration=0.05, interval=0.01,
+                    snapshot_at=-1, snapshot_server=None, output=str(Path(directory) / "m.csv"),
+                )
+                monitor_keeper.monitor(args)
+        trigger.assert_not_called()
+
+    @patch.object(monitor_keeper, "send_four_letter", return_value="")
+    def test_srst_failure_is_reported(self, command):
+        args = SimpleNamespace(
+            servers=["a:2181"], reset_stats=True, duration=5, interval=1,
+            snapshot_at=None, snapshot_server=None, output="unused.csv",
+        )
+        with self.assertRaises(RuntimeError):
+            monitor_keeper.monitor(args)
+
+    @patch.object(monitor_keeper, "SNAPSHOT_COMPLETION_TIMEOUT", 0.2)
+    @patch.object(monitor_keeper, "SNAPSHOT_CHECK_INTERVAL", 0.05)
+    @patch.object(monitor_keeper, "send_four_letter", return_value="last_snapshot_idx\t1\n")
+    @patch.object(monitor_keeper, "trigger_snapshot")
+    @patch.object(monitor_keeper, "read_metrics", return_value={"zk_server_state": "standalone"})
+    def test_snapshot_timeout_enforced_with_coarse_interval(self, metrics, trigger, command):
+        def fake_trigger(host, port, result):
+            result["response"] = "2"
+
+        trigger.side_effect = fake_trigger
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(
+                servers=["a:2181"], reset_stats=False, duration=5, interval=10,
+                snapshot_at=0, snapshot_server=None, output=str(Path(directory) / "m.csv"),
+            )
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                monitor_keeper.monitor(args)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+
     def test_cli_rejects_non_positive_interval(self):
         with patch.object(
             sys, "argv",
@@ -475,6 +524,7 @@ class SnapshotMonitorTests(unittest.TestCase):
             )
             monitor_keeper.monitor(args)
         wait.assert_not_called()
+        self.assertEqual(command.call_count, 1)
 
     @patch.object(monitor_keeper, "SNAPSHOT_COMPLETION_TIMEOUT", 0)
     @patch.object(monitor_keeper, "send_four_letter", return_value="last_snapshot_idx\t1\n")
@@ -552,6 +602,10 @@ class BenchPreflightTests(unittest.TestCase):
 
     def test_invalid_timeout_rejected_before_setup(self):
         self.reject("--profile", "smoke", "--servers", "127.0.0.1:1", "--operation-timeout-ms", "0")
+
+    def test_runner_numeric_bounds_rejected_before_setup(self):
+        self.reject("--profile", "smoke", "--servers", "127.0.0.1:1", "--duration", str(2**32))
+        self.reject("--profile", "smoke", "--servers", "127.0.0.1:1", "--session-timeout-ms", str(2**31))
 
     def test_small_multi_size_rejected_before_setup(self):
         self.reject("--profile", "smoke", "--servers", "127.0.0.1:1", "--multi-size", "2")
