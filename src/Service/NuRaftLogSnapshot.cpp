@@ -838,6 +838,11 @@ bool KeeperSnapshotManager::existSnapshot(const snapshot & meta) const
     return snapshots.find(getSnapshotStoreMapKey(meta)) != snapshots.end();
 }
 
+bool KeeperSnapshotManager::discardSnapshot(const snapshot & meta)
+{
+    return snapshots.erase(getSnapshotStoreMapKey(meta)) > 0;
+}
+
 bool KeeperSnapshotManager::existSnapshotObject(const snapshot & meta, ulong obj_id) const
 {
     auto it = snapshots.find(getSnapshotStoreMapKey(meta));

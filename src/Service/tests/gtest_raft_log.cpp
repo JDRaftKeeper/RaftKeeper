@@ -16,6 +16,53 @@
 using namespace nuraft;
 using namespace RK;
 
+namespace
+{
+/// Read the per-entry codec tag byte of every entry in a V2 log segment file.
+std::vector<uint8_t> readV2EntryCodecTags(const String & path)
+{
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    EXPECT_TRUE(in.good()) << "Failed to open log segment " << path;
+    if (!in.good())
+        return {};
+
+    const size_t file_size = static_cast<size_t>(in.tellg());
+    if (file_size < 9)
+        return {};
+
+    in.seekg(0);
+    uint8_t magic_and_version[9];
+    in.read(reinterpret_cast<char *>(magic_and_version), sizeof(magic_and_version));
+    EXPECT_TRUE(in.good()) << "Failed to read header of " << path;
+    EXPECT_EQ(magic_and_version[8], static_cast<uint8_t>(LogVersion::V2));
+
+    std::vector<uint8_t> tags;
+    size_t offset = sizeof(magic_and_version);
+    while (offset < file_size)
+    {
+        LogEntryHeader header{};
+        in.seekg(static_cast<std::streamoff>(offset));
+        in.read(reinterpret_cast<char *>(&header), LogEntryHeader::HEADER_SIZE);
+        EXPECT_TRUE(in.good()) << "Failed to read entry header at offset " << offset << " in " << path;
+        if (!in.good())
+            break;
+
+        EXPECT_GT(header.data_length, 0u);
+        uint8_t codec = 0xFF;
+        in.seekg(static_cast<std::streamoff>(offset + LogEntryHeader::HEADER_SIZE));
+        in.read(reinterpret_cast<char *>(&codec), 1);
+        EXPECT_TRUE(in.good()) << "Failed to read codec tag at offset " << offset << " in " << path;
+        if (!in.good())
+            break;
+
+        tags.push_back(codec);
+        offset += LogEntryHeader::HEADER_SIZE + header.data_length;
+    }
+    EXPECT_EQ(offset, file_size) << "Entry parsing did not consume the whole segment " << path;
+    return tags;
+}
+}
+
 
 TEST(RaftLog, writeAndReadUInt32)
 {
@@ -588,14 +635,15 @@ TEST(RaftLogZstd, mixedCodecReadback)
     cleanDirectory(log_dir);
 
     String key("/ck/table/t");
-    String data("hello world from raft");
+    String raw_data("hello world from raft");
+    String zstd_data(512, 'Z'); /// compressible, so the ZSTD tag must be used
 
     {
         auto store = LogSegmentStore::getInstance(log_dir, true,
             LogSegmentStore::MAX_LOG_SEGMENT_FILE_SIZE, LogEntryCodec::RAW);
         ASSERT_NO_THROW(store->init());
         for (int i = 0; i < 3; i++)
-            appendEntry(store, 1, key, data);
+            appendEntry(store, 1, key, raw_data);
         ASSERT_NO_THROW(store->close());
     }
     {
@@ -603,7 +651,7 @@ TEST(RaftLogZstd, mixedCodecReadback)
             LogSegmentStore::MAX_LOG_SEGMENT_FILE_SIZE, LogEntryCodec::ZSTD);
         ASSERT_NO_THROW(store->init());
         for (int i = 0; i < 3; i++)
-            appendEntry(store, 1, key, data);
+            appendEntry(store, 1, key, zstd_data);
 
         /// All 6 entries must be readable regardless of their codec.
         for (int i = 1; i <= 6; i++)
@@ -612,9 +660,95 @@ TEST(RaftLogZstd, mixedCodecReadback)
             ASSERT_NE(entry, nullptr) << "entry " << i << " is null";
             auto req = getZookeeperCreateRequest(entry);
             ASSERT_EQ(req->path, key);
-            ASSERT_EQ(req->data, data);
+            ASSERT_EQ(req->data, i <= 3 ? raw_data : zstd_data);
         }
         ASSERT_NO_THROW(store->close());
     }
+
+    /// Reopening an existing V2 open segment must keep the configured write codec:
+    /// entries appended after reopen are compressed and carry the ZSTD tag on disk.
+    {
+        std::vector<String> files;
+        Poco::File(log_dir).list(files);
+        ASSERT_EQ(files.size(), 1u);
+        auto tags = readV2EntryCodecTags(log_dir + "/" + files[0]);
+        ASSERT_EQ(tags.size(), 6u);
+        for (size_t i = 0; i < 3; ++i)
+            EXPECT_EQ(tags[i], static_cast<uint8_t>(LogEntryCodec::RAW)) << "entry " << (i + 1);
+        for (size_t i = 3; i < 6; ++i)
+            EXPECT_EQ(tags[i], static_cast<uint8_t>(LogEntryCodec::ZSTD)) << "entry " << (i + 1);
+    }
+
+    /// Entries written by the reopened store still read back from disk.
+    {
+        auto store = LogSegmentStore::getInstance(log_dir, true,
+            LogSegmentStore::MAX_LOG_SEGMENT_FILE_SIZE, LogEntryCodec::ZSTD);
+        ASSERT_NO_THROW(store->init());
+        for (int i = 1; i <= 6; i++)
+        {
+            auto entry = store->getEntry(i);
+            ASSERT_NE(entry, nullptr) << "entry " << i << " is null";
+            auto req = getZookeeperCreateRequest(entry);
+            ASSERT_EQ(req->path, key);
+            ASSERT_EQ(req->data, i <= 3 ? raw_data : zstd_data);
+        }
+        ASSERT_NO_THROW(store->close());
+    }
+
+    cleanDirectory(log_dir);
+}
+
+TEST(RaftLog, emptyLegacyOpenSegmentRollsToV2)
+{
+    String log_dir(LOG_DIR + "/v1_empty_upgrade");
+    cleanDirectory(log_dir);
+    Poco::File(log_dir).createDirectories();
+
+    const String create_time = "20260101000000";
+    const String old_file_name = "log_1_open_" + create_time;
+    const String old_file_path = log_dir + "/" + old_file_name;
+
+    /// Empty legacy V1 open segment: header only, no entries.
+    {
+        std::ofstream out(old_file_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        uint8_t file_header[9] = {0, 'R', 'a', 'f', 't', 'L', 'o', 'g', static_cast<uint8_t>(LogVersion::V1)};
+        out.write(reinterpret_cast<const char *>(file_header), sizeof(file_header));
+        ASSERT_TRUE(out.good());
+    }
+
+    String key("/ck/table/after_empty");
+    String data(512, 'E');
+
+    {
+        auto store = LogSegmentStore::getInstance(log_dir, true, LogSegmentStore::MAX_LOG_SEGMENT_FILE_SIZE, LogEntryCodec::ZSTD);
+        ASSERT_NO_THROW(store->init());
+        ASSERT_FALSE(Poco::File(old_file_path).exists());
+        ASSERT_EQ(store->firstLogIndex(), 1u);
+        ASSERT_EQ(store->lastLogIndex(), 0u);
+
+        ASSERT_EQ(appendEntry(store, 1, key, data), 1u);
+        ASSERT_EQ(store->getVersion(1), LogVersion::V2);
+        auto entry = store->getEntry(1);
+        ASSERT_NE(entry, nullptr);
+        auto request = getZookeeperCreateRequest(entry);
+        ASSERT_EQ(request->path, key);
+        ASSERT_EQ(request->data, data);
+        ASSERT_NO_THROW(store->close());
+    }
+
+    /// Reopen from disk: the new V2 segment must be valid and readable.
+    {
+        auto store = LogSegmentStore::getInstance(log_dir, true, LogSegmentStore::MAX_LOG_SEGMENT_FILE_SIZE, LogEntryCodec::ZSTD);
+        ASSERT_NO_THROW(store->init());
+        ASSERT_EQ(store->lastLogIndex(), 1u);
+        auto entry = store->getEntry(1);
+        ASSERT_NE(entry, nullptr);
+        auto request = getZookeeperCreateRequest(entry);
+        ASSERT_EQ(request->path, key);
+        ASSERT_EQ(request->data, data);
+        ASSERT_NO_THROW(store->close());
+    }
+
     cleanDirectory(log_dir);
 }

@@ -78,7 +78,8 @@ NuRaftLogSegment::NuRaftLogSegment(const String & log_dir_, UInt64 first_index_,
 {
 }
 
-NuRaftLogSegment::NuRaftLogSegment(const String & log_dir_, UInt64 first_index_, const String & file_name_, const String & create_time_)
+NuRaftLogSegment::NuRaftLogSegment(
+    const String & log_dir_, UInt64 first_index_, const String & file_name_, const String & create_time_, LogEntryCodec write_codec_)
     : log_dir(log_dir_)
     , first_index(first_index_)
     , last_index(first_index_ - 1)
@@ -86,6 +87,7 @@ NuRaftLogSegment::NuRaftLogSegment(const String & log_dir_, UInt64 first_index_,
     , file_name(file_name_)
     , create_time(create_time_)
     , version(LogVersion::UNKNOWN)
+    , write_codec(write_codec_)
     , log(&(Poco::Logger::get("NuRaftLogSegment")))
 {
 }
@@ -697,8 +699,19 @@ void LogSegmentStore::openNewSegmentIfNeeded()
     std::lock_guard write_lock(seg_mutex);
     if (open_segment)
     {
-        open_segment->close(true);
-        closed_segments.push_back(open_segment);
+        if (open_segment->firstIndex() > open_segment->lastIndex())
+        {
+            /// An empty open segment (e.g. a legacy V0/V1 segment rolled over before any append)
+            /// must be deleted rather than closed, otherwise close(true) would create a file with
+            /// an invalid range like log_N_(N-1)_... which fails validation on the next startup.
+            LOG_INFO(log, "Removing empty open log segment {}", open_segment->getFileName());
+            open_segment->remove();
+        }
+        else
+        {
+            open_segment->close(true);
+            closed_segments.push_back(open_segment);
+        }
         open_segment = nullptr;
     }
 
@@ -997,7 +1010,7 @@ void LogSegmentStore::loadSegmentMetaData()
         {
             if (open_segment)
                 throwFromErrno(ErrorCodes::CORRUPTED_LOG, "Find more than one open segment in {}", log_dir);
-            open_segment = cs_new<NuRaftLogSegment>(log_dir, first_index, file, String(create_time));
+            open_segment = cs_new<NuRaftLogSegment>(log_dir, first_index, file, String(create_time), write_codec);
         }
         else
         {
@@ -1105,7 +1118,7 @@ void LogSegmentStore::loadSegments()
         LOG_INFO(log, "Loading open segment {} ", log_dir, open_segment->getFileName());
         open_segment->load();
 
-        if (first_log_index.load() > open_segment->lastIndex())
+        if (open_segment->firstIndex() <= open_segment->lastIndex() && first_log_index.load() > open_segment->lastIndex())
         {
             throw Exception(
                 ErrorCodes::CORRUPTED_LOG,
