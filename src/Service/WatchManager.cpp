@@ -36,6 +36,7 @@ ResponsesForSessions WatchManager::processWatches(const String & path, Coordinat
     switch (opnum)
     {
         case Coordination::OpNum::Create:
+        case Coordination::OpNum::CreateIfNotExists:
             return processWatches(path, Coordination::Event::CREATED);
         case Coordination::OpNum::Remove:
         case Coordination::OpNum::TryRemove:
