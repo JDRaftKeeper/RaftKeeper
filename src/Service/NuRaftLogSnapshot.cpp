@@ -91,6 +91,9 @@ void KeeperSnapshotStore::serializeNodeV2(
     uint64_t & processed,
     uint32_t & checksum)
 {
+    if (!isValidSnapshotNodePath(path))
+        throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Invalid node path {} while serializing snapshot", path);
+
     auto node = store.getNode(path);
 
     /// In case of node is deleted
@@ -149,7 +152,11 @@ void KeeperSnapshotStore::serializeNodeV2(
         path_with_slash += '/';
 
     for (const auto & child : node->children)
+    {
+        if (child.empty())
+            throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Empty child name under {} while serializing snapshot", path);
         serializeNodeV2(out, batch, store, path_with_slash + child, processed, checksum);
+    }
 }
 
 uint32_t KeeperSnapshotStore::serializeNodeAsync(

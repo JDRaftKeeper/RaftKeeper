@@ -132,6 +132,8 @@ UInt32 updateCheckSum(UInt32 checksum, UInt32 data_crc);
 /// Serialize and parse keeper node. Please note that children is ignored for we build parent relationship after load all data.
 String serializeKeeperNode(const String & path, const ptr<KeeperNode> & node, SnapshotVersion version);
 ptr<KeeperNodeWithPath> parseKeeperNode(const String & buf, SnapshotVersion version);
+/// Snapshot node paths must be absolute and contain no empty components.
+bool isValidSnapshotNodePath(const String & path);
 
 
 /// save batch data in snapshot object

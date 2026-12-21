@@ -435,6 +435,15 @@ ptr<SnapshotBatchBody> SnapshotBatchBody::parse(const String & data)
     return batch_body;
 }
 
+bool isValidSnapshotNodePath(const String & path)
+{
+    if (path.empty() || path[0] != '/')
+        return false;
+    if (path == "/")
+        return true;
+    return path.back() != '/' && path.find("//") == String::npos;
+}
+
 void parseBatchDataV2(KeeperStore & store, SnapshotBatchBody & batch, BucketEdges & buckets_edges, BucketNodes & bucket_nodes, SnapshotVersion version)
 {
     for (size_t i = 0; i < batch.size(); i++)
@@ -456,6 +465,9 @@ void parseBatchDataV2(KeeperStore & store, SnapshotBatchBody & batch, BucketEdge
             throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot is corrupted, can't parse the {}th node in batch", i + 1);
         }
 
+        if (!isValidSnapshotNodePath(path))
+            throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot contains invalid node path {}", path);
+
         if (version == SnapshotVersion::V0)
             node->acl_id = 0;
 
@@ -473,7 +485,7 @@ void parseBatchDataV2(KeeperStore & store, SnapshotBatchBody & batch, BucketEdge
         {
             auto rslash_pos = path.rfind('/');
 
-            if (unlikely(rslash_pos < 0))
+            if (unlikely(rslash_pos == String::npos))
                 throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Can't find parent path for path {}", path);
 
             auto parent_path = rslash_pos == 0 ? "/" : path.substr(0, rslash_pos);

@@ -371,6 +371,50 @@ TEST_F(SnapshotFormatTest, RejectsOversizedBatchBeforeAllocation)
     }
 }
 
+TEST_F(SnapshotFormatTest, RejectsInvalidNodePaths)
+{
+    auto node = std::make_shared<KeeperNode>();
+    node->data = "x";
+
+    for (const String & path : {String("//"), String("/trailing/"), String("relative"), String(""), String("/a//b")})
+    {
+        SCOPED_TRACE(path);
+        SnapshotBatchBody batch;
+        batch.type = SnapshotBatchType::SNAPSHOT_TYPE_DATA;
+        batch.add(serializeKeeperNode(path, node, SnapshotVersion::V4));
+
+        KeeperStore target(500);
+        BucketEdges edges{};
+        BucketNodes nodes{};
+        expectErrorCode(
+            [&] { parseBatchDataV2(target, batch, edges, nodes, SnapshotVersion::V4); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+    }
+
+    SnapshotBatchBody valid;
+    valid.type = SnapshotBatchType::SNAPSHOT_TYPE_DATA;
+    for (const String & path : {String("/"), String("/valid"), String("/valid/child")})
+        valid.add(serializeKeeperNode(path, node, SnapshotVersion::V4));
+
+    KeeperStore target(500);
+    BucketEdges edges{};
+    BucketNodes nodes{};
+    parseBatchDataV2(target, valid, edges, nodes, SnapshotVersion::V4);
+    size_t parsed = 0;
+    for (const auto & bucket : nodes)
+        parsed += bucket.size();
+    EXPECT_EQ(parsed, 3u);
+}
+
+TEST_F(SnapshotFormatTest, RejectsEmptyChildNameDuringSerialization)
+{
+    store.getNode("/")->children.insert("");
+    snapshot meta(1, 1, config, store.getNodesCount());
+    KeeperSnapshotStore writer(dir + "/bad_tree", meta, 100, 1, SnapshotVersion::V4);
+    writer.init();
+    expectErrorCode(
+        [&] { writer.createObjects(store, store.getZxid(), store.getSessionIDCounter()); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+}
+
 TEST_F(SnapshotFormatTest, CorruptedBodyIsRejected)
 {
     snapshot meta(1, 1, config, store.getNodesCount());
