@@ -134,6 +134,51 @@ def handshake(node_name=node1.name, session_timeout=11000, session_id=0):
     return client
 
 
+def send_handshake_request(client, session_timeout=11000, session_id=0):
+    protocol_version = 0
+    last_zxid_seen = 0
+    session_passwd = b"\x00" * 16
+    read_only = 0
+
+    req = bytearray()
+    req.extend(
+        int_long_int_long_struct.pack(
+            protocol_version, last_zxid_seen, session_timeout, session_id
+        )
+    )
+    req.extend(write_buffer(session_passwd))
+    req.extend([1 if read_only else 0])
+    client.send(int_struct.pack(45) + req)
+
+
+def read_handshake_response(client):
+    data = b""
+    while len(data) < 4:
+        chunk = client.recv(4 - len(data))
+        if not chunk:
+            raise AssertionError("Connection closed during handshake")
+        data += chunk
+    length = int_struct.unpack_from(data, 0)[0]
+    while len(data) < 4 + length:
+        chunk = client.recv(4 + length - len(data))
+        if not chunk:
+            raise AssertionError("Connection closed during handshake")
+        data += chunk
+    proto_version, negotiated_timeout, session_id = int_int_long_struct.unpack_from(
+        data, 4
+    )
+    return proto_version, negotiated_timeout, session_id
+
+
+def handshake_with_session(node_name=node1.name, session_timeout=11000, session_id=0):
+    client = get_keeper_socket(node_name)
+    send_handshake_request(client, session_timeout, session_id)
+    proto_version, negotiated_timeout, negotiated_session_id = read_handshake_response(
+        client
+    )
+    return client, proto_version, negotiated_timeout, negotiated_session_id
+
+
 def heartbeat(client):
     length = 8
     xid = 1
@@ -534,3 +579,143 @@ def test_set_watches_restore_fires_correct_events(started_cluster):
 
     close_keeper_socket(client)
     close_keeper_socket(client2)
+
+
+def test_reconnect_old_connection_close_keeps_new_session_alive(started_cluster):
+    wait_nodes()
+    old_client = new_client = None
+    try:
+        old_client, _, _, session_id = handshake_with_session(
+            node1.name, session_timeout=30000
+        )
+        assert session_id != 0
+
+        new_client, _, negotiated_timeout, new_session_id = handshake_with_session(
+            node1.name, session_timeout=30000, session_id=session_id
+        )
+        assert new_session_id == session_id
+        assert negotiated_timeout > 0
+
+        # Closing the old connection must not unregister the new owner's callback.
+        close_keeper_socket(old_client)
+        old_client = None
+        time.sleep(0.5)
+
+        assert len(heartbeat(new_client)) > 0
+    finally:
+        close_keeper_socket(old_client)
+        close_keeper_socket(new_client)
+
+
+def test_old_connection_rejected_after_takeover(started_cluster):
+    wait_nodes()
+
+    def expect_closed(client):
+        client.settimeout(5)
+        try:
+            data = client.recv(100_000)
+        except (ConnectionResetError, BrokenPipeError):
+            data = b""
+        assert data == b"", "stale connection must be closed, got {}".format(data.hex())
+
+    old_client = new_client = old_close_client = new_close_client = None
+    try:
+        # A request on the old connection after takeover must be rejected: the
+        # old connection is closed and no response is routed to the new owner.
+        old_client, _, _, session_id = handshake_with_session(
+            node1.name, session_timeout=30000
+        )
+        assert session_id != 0
+        new_client, _, _, new_session_id = handshake_with_session(
+            node1.name, session_timeout=30000, session_id=session_id
+        )
+        assert new_session_id == session_id
+
+        send_raw_request(old_client, xid=7001, op_num=11)
+        expect_closed(old_client)
+        old_client.close()
+        old_client = None
+
+        send_raw_request(new_client, xid=7002, op_num=11)
+        xid, zxid, err, body = recv_reply(new_client)
+        assert xid == 7002
+        assert err == 0
+        assert_no_more_replies(new_client)
+
+        # A stale Close request from the old connection must not close the new one.
+        old_close_client, _, _, close_session_id = handshake_with_session(
+            node1.name, session_timeout=30000
+        )
+        assert close_session_id != 0
+        new_close_client, _, _, negotiated_session_id = handshake_with_session(
+            node1.name, session_timeout=30000, session_id=close_session_id
+        )
+        assert negotiated_session_id == close_session_id
+
+        send_raw_request(old_close_client, xid=7003, op_num=-11)
+        expect_closed(old_close_client)
+        old_close_client.close()
+        old_close_client = None
+
+        send_raw_request(new_close_client, xid=7004, op_num=11)
+        xid, zxid, err, body = recv_reply(new_close_client)
+        assert xid == 7004
+        assert err == 0
+        assert_no_more_replies(new_close_client)
+    finally:
+        close_keeper_socket(old_client)
+        close_keeper_socket(new_client)
+        close_keeper_socket(old_close_client)
+        close_keeper_socket(new_close_client)
+
+
+def test_overlapping_update_session_does_not_abort(started_cluster):
+    def start(node):
+        node.start_raftkeeper(start_wait=False)
+
+    wait_nodes()
+    pool = Pool(2)
+    owner = first = second = None
+    try:
+        owner, _, _, session_id = handshake_with_session(
+            node1.name, session_timeout=30000
+        )
+        assert session_id != 0
+
+        node2.stop_raftkeeper()
+        node3.stop_raftkeeper()
+
+        # Without quorum, UpdateSession stays pending, so the second connection
+        # registers a callback for the same session while the first is in flight.
+        expected = "This ZooKeeper instance is not currently serving requests\n"
+        deadline = time.time() + 30
+        while node1.send_4lw_cmd("stat") != expected:
+            assert time.time() < deadline, "node1 should stop serving after losing quorum"
+            time.sleep(0.5)
+
+        first = get_keeper_socket(node1.name)
+        second = get_keeper_socket(node1.name)
+        send_handshake_request(first, 30000, session_id)
+        send_handshake_request(second, 30000, session_id)
+        time.sleep(1)
+
+        assert node1.get_process_pid("raftkeeper") is not None
+        assert node1.send_4lw_cmd("ruok") == "imok"
+        assert not node1.contains_in_log("has already registered")
+
+        # Neither connection may be closed by a duplicate-registration error.
+        for client in [first, second]:
+            client.settimeout(0.5)
+            try:
+                data = client.recv(100)
+                assert data, "server closed an overlapping UpdateSession connection"
+            except socket.timeout:
+                pass
+    finally:
+        close_keeper_socket(owner)
+        close_keeper_socket(first)
+        close_keeper_socket(second)
+        pool.map(start, [node2, node3])
+        node2.wait_for_join_cluster()
+        node3.wait_for_join_cluster()
+        pool.close()

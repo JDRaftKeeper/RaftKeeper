@@ -92,6 +92,23 @@ private:
     /// destroy connection
     void destroyMe();
 
+    /// Guards callback execution against connection destruction. Callbacks are
+    /// dispatched from the response thread while destroyMe() runs on the reactor
+    /// thread; both sides synchronize on this guard before touching `this`.
+    struct CallbackGuard
+    {
+        std::mutex mutex;
+        bool alive = true;
+    };
+
+    static std::atomic<uint64_t> next_owner_id;
+    /// Unique id of this connection, used to tag dispatcher callbacks so one
+    /// connection cannot unregister another connection's newer registration.
+    uint64_t owner_id = 0;
+    std::shared_ptr<CallbackGuard> callback_guard = std::make_shared<CallbackGuard>();
+    /// Opnum registered for the pending handshake callback, if any.
+    Coordination::OpNum handshake_opnum = Coordination::OpNum::Close;
+
     // Todo Add configuration sent_buffer_size
     static constexpr size_t SENT_BUFFER_SIZE = 16384;
     FIFOBuffer send_buf = FIFOBuffer(SENT_BUFFER_SIZE);

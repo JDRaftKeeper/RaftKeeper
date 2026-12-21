@@ -3,6 +3,7 @@
 #include <Common/ThreadPool.h>
 #include <libnuraft/nuraft.hxx>
 
+#include <Service/ResponseCallbackTable.h>
 #include <ZooKeeper/ZooKeeperCommon.h>
 
 
@@ -89,6 +90,10 @@ struct RequestForSession
     int32_t server_id{-1};
     int32_t client_id{-1};
 
+    /// Connection that originated this request. Not serialized into the Raft log:
+    /// 0 means unspecified/legacy and routes to the session's current owner.
+    CallbackOwnerId owner_id = 0;
+
     //    /// RaftKeeper can generate request, for example: sessionCleanerTask
     //    bool is_internal{false};
 
@@ -113,6 +118,9 @@ struct ResponseForSession
 {
     int64_t session_id;
     Coordination::ZooKeeperResponsePtr response;
+    /// Originating connection for direct request responses; 0 for watches and
+    /// legacy/unspecified responses, which route to the session's current owner.
+    CallbackOwnerId owner_id = 0;
 };
 
 using ResponsesForSessions = std::vector<ResponseForSession>;

@@ -161,6 +161,7 @@ bool RequestProcessor::shouldProcessCommittedRequest(RequestForSession & committ
     {
         found_in_pending_queue = true;
         committed_request.create_time = first_pending_request.create_time;
+        committed_request.owner_id = first_pending_request.owner_id;
         std::unique_lock lk(mutex);
         if (error_request_ids.contains(first_pending_request.getRequestId()))
         {
@@ -343,7 +344,7 @@ void RequestProcessor::processErrorRequest(size_t count)
                 response->error = error_request.error_code == nuraft::cmd_result_code::TIMEOUT ? Coordination::Error::ZOPERATIONTIMEOUT
                                                                                                : Coordination::Error::ZCONNECTIONLOSS;
 
-                responses_queue.push(ResponseForSession{session_id, response});
+                responses_queue.push(ResponseForSession{session_id, response, request->owner_id});
 
                 error_request_ids.erase(error_request.getRequestId());
                 error_requests.erase(error_requests.begin());
@@ -465,7 +466,7 @@ void RequestProcessor::applyRequest(const RequestForSession & request) const
                 response->zxid = 0;
                 response->error = Coordination::Error::ZCONNECTIONLOSS;
 
-                responses_queue.push(ResponseForSession{request.session_id, response});
+                responses_queue.push(ResponseForSession{request.session_id, response, request.owner_id});
             }
         }
         else
@@ -511,7 +512,7 @@ void RequestProcessor::shutdown()
         response->zxid = 0;
         response->request_created_time_ms = request_for_session.create_time;
         response->error = Coordination::Error::ZSESSIONEXPIRED;
-        responses_queue.push(ResponseForSession{request_for_session.session_id, response});
+        responses_queue.push(ResponseForSession{request_for_session.session_id, response, request_for_session.owner_id});
     }
 }
 
