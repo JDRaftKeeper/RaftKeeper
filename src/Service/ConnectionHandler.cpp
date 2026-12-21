@@ -603,7 +603,7 @@ std::pair<Coordination::OpNum, Coordination::XID> ConnectionHandler::receiveRequ
         request->xid = xid;
         request->readImpl(body);
 
-        if (!keeper_dispatcher->pushRequest(request, session_id))
+        if (!keeper_dispatcher->pushRequest(request, session_id, owner_id))
             throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Session {} already disconnected", toHexString(session_id.load()));
     }
     catch (const Coordination::Exception & e)
@@ -767,7 +767,7 @@ void ConnectionHandler::destroyMe()
     /// Unregister by owner so a newer connection's callback is never removed.
     if (session_id)
         keeper_dispatcher->unregisterUserResponseCallBack(session_id, owner_id);
-    if (internal_id && (handshake_opnum == Coordination::OpNum::NewSession || handshake_opnum == Coordination::OpNum::UpdateSession))
+    if (handshake_opnum == Coordination::OpNum::NewSession || handshake_opnum == Coordination::OpNum::UpdateSession)
         keeper_dispatcher->unRegisterSessionResponseCallback(handshake_opnum, internal_id, owner_id);
 
     delete this;

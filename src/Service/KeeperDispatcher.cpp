@@ -107,7 +107,8 @@ void KeeperDispatcher::responseThread()
 
             try
             {
-                invokeResponseCallBack(response_for_session.session_id, response_for_session.response);
+                invokeResponseCallBack(
+                    response_for_session.session_id, response_for_session.response, response_for_session.owner_id);
                 /// ZooKeeperResponsePtr should reset here to avoid destruction in responses_queue.tryPop()
                 /// See details in https://github.com/JDRaftKeeper/RaftKeeper/issues/290
                 response_for_session.response.reset();
@@ -120,7 +121,8 @@ void KeeperDispatcher::responseThread()
     }
 }
 
-void KeeperDispatcher::invokeResponseCallBack(int64_t session_id, const Coordination::ZooKeeperResponsePtr & response)
+void KeeperDispatcher::invokeResponseCallBack(
+    int64_t session_id, const Coordination::ZooKeeperResponsePtr & response, CallbackOwnerId owner_id)
 {
     /// session request
     if (unlikely(isSessionRequest(response->getOpNum())))
@@ -131,7 +133,19 @@ void KeeperDispatcher::invokeResponseCallBack(int64_t session_id, const Coordina
         auto session_writer = callbacks.find(session_id);
         if (session_writer == callbacks.end())
             return;
-        session_writer->second.callback(response);
+        if (owner_id != 0 && session_writer->second.owner_id != owner_id)
+        {
+            LOG_DEBUG(
+                log,
+                "Drop stale {} response for session {} from connection {}",
+                Coordination::toString(response->getOpNum()),
+                toHexString(session_id),
+                owner_id);
+            return;
+        }
+        /// Copy before invoking: the callback may unregister (erase) this entry.
+        ZooKeeperResponseCallback callback = session_writer->second.callback;
+        callback(response);
     }
     /// user request
     else
@@ -140,14 +154,21 @@ void KeeperDispatcher::invokeResponseCallBack(int64_t session_id, const Coordina
         auto session_writer = user_response_callbacks.find(session_id);
         if (session_writer == user_response_callbacks.end())
             return;
+        if (owner_id != 0 && session_writer->second.owner_id != owner_id)
+        {
+            LOG_DEBUG(log, "Drop stale response for session {} from connection {}", toHexString(session_id), owner_id);
+            return;
+        }
 
-        const auto owner_id = session_writer->second.owner_id;
-        session_writer->second.callback(response);
+        /// Copy callback and owner before invoking: the callback may unregister this entry.
+        const auto callback_owner_id = session_writer->second.owner_id;
+        ZooKeeperResponseCallback callback = session_writer->second.callback;
+        callback(response);
         /// Session closed, no more writes
         if (response->xid != Coordination::WATCH_XID && response->getOpNum() == Coordination::OpNum::Close)
         {
             read_lock.unlock();
-            unregisterUserResponseCallBack(session_id, owner_id);
+            unregisterUserResponseCallBack(session_id, callback_owner_id);
         }
     }
 }
@@ -186,31 +207,39 @@ bool KeeperDispatcher::pushSessionRequest(const Coordination::ZooKeeperRequestPt
     return true;
 }
 
-bool KeeperDispatcher::pushRequest(const Coordination::ZooKeeperRequestPtr & request, int64_t session_id)
+bool KeeperDispatcher::pushRequest(
+    const Coordination::ZooKeeperRequestPtr & request, int64_t session_id, CallbackOwnerId owner_id)
 {
-    {
-        std::shared_lock<std::shared_mutex> read_lock(response_callbacks_mutex);
-        /// session is expired by server
-        if (!user_response_callbacks.contains(session_id))
-            return false;
-    }
-
     RequestForSession request_info;
     request_info.request = request;
     request_info.session_id = session_id;
+    request_info.owner_id = owner_id;
 
     using namespace std::chrono;
     request_info.create_time = getCurrentTimeMilliseconds();
 
-    LOG_TRACE(log, "Push user request #{}#{}#{}", toHexString(session_id), request->xid, Coordination::toString(request->getOpNum()));
-    /// Put close requests without timeouts
+    LOG_TRACE(
+        log,
+        "Push user request #{}#{}#{} from connection {}",
+        toHexString(session_id),
+        request->xid,
+        Coordination::toString(request->getOpNum()),
+        owner_id);
+
+    /// Hold the callback table lock through enqueue so a session takeover (which
+    /// takes the write lock when registering the new connection's callback) cannot
+    /// interleave between the owner check and the queue push.
+    std::shared_lock<std::shared_mutex> read_lock(response_callbacks_mutex);
+    auto session_it = user_response_callbacks.find(session_id);
+    /// session is expired by server or request comes from a stale connection
+    if (session_it == user_response_callbacks.end() || (owner_id != 0 && session_it->second.owner_id != owner_id)
+        || !requests_queue)
+        return false;
+
+    /// Bounded push while holding the shared lock: Close requests used to wait
+    /// without a timeout, which could hold the lock indefinitely under backpressure.
     Stopwatch watch;
-    if (request->getOpNum() == Coordination::OpNum::Close)
-    {
-        if (!requests_queue->push(std::move(request_info)))
-            throw Exception("Cannot push request to queue", ErrorCodes::SYSTEM_ERROR);
-    }
-    else if (!requests_queue->tryPush(std::move(request_info), configuration_and_settings->raft_settings->operation_timeout_ms))
+    if (!requests_queue->tryPush(std::move(request_info), configuration_and_settings->raft_settings->operation_timeout_ms))
         throw Exception("Cannot push request to queue within operation timeout", ErrorCodes::TIMEOUT_EXCEEDED);
     Metrics::getMetrics().push_request_queue_time_ms->add(watch.elapsedMilliseconds());
     return true;
@@ -300,31 +329,31 @@ void KeeperDispatcher::shutdown()
 {
     try
     {
+        std::lock_guard shutdown_lock(shutdown_mutex);
         {
             std::lock_guard lock(push_request_mutex);
-
             if (shutdown_called)
                 return;
 
             LOG_INFO(log, "Shutting down dispatcher");
             shutdown_called = true;
-
-            LOG_INFO(log, "Shutting down update_configuration_thread");
-            if (update_configuration_thread.joinable())
-                update_configuration_thread.join();
-
-            LOG_INFO(log, "Shutting down session_cleaner_thread");
-            if (session_cleaner_thread.joinable())
-                session_cleaner_thread.join();
-
-            LOG_INFO(log, "Shutting down request_thread");
-            if (request_thread)
-                request_thread->wait();
-
-            LOG_INFO(log, "Shutting down responses_thread");
-            if (responses_thread)
-                responses_thread->wait();
         }
+
+        LOG_INFO(log, "Shutting down update_configuration_thread");
+        if (update_configuration_thread.joinable())
+            update_configuration_thread.join();
+
+        LOG_INFO(log, "Shutting down session_cleaner_thread");
+        if (session_cleaner_thread.joinable())
+            session_cleaner_thread.join();
+
+        LOG_INFO(log, "Shutting down request_thread");
+        if (request_thread)
+            request_thread->wait();
+
+        LOG_INFO(log, "Shutting down responses_thread");
+        if (responses_thread)
+            responses_thread->wait();
 
         request_forwarder.shutdown();
         request_accumulator.shutdown();
@@ -337,11 +366,11 @@ void KeeperDispatcher::shutdown()
 
         LOG_INFO(log, "Sending session expired error for unhandled request.");
         RequestForSession request_for_session;
-        while (requests_queue->tryPopAny(request_for_session))
+        while (requests_queue && requests_queue->tryPopAny(request_for_session))
         {
             auto response = request_for_session.request->makeResponse();
             response->error = Coordination::Error::ZSESSIONEXPIRED;
-            invokeResponseCallBack(request_for_session.session_id, response);
+            invokeResponseCallBack(request_for_session.session_id, response, request_for_session.owner_id);
         }
         std::unique_lock<std::shared_mutex> write_lock(response_callbacks_mutex);
         user_response_callbacks.clear();
@@ -460,6 +489,8 @@ void KeeperDispatcher::deadSessionCleanThread()
             {
                 std::this_thread::sleep_for(
                     std::chrono::milliseconds(configuration_and_settings->raft_settings->dead_session_check_period_ms));
+                if (shutdown_called)
+                    break;
 
                 auto dead_sessions = server->getDeadSessions();
                 if (!dead_sessions.empty())
@@ -467,6 +498,8 @@ void KeeperDispatcher::deadSessionCleanThread()
 
                 for (int64_t dead_session : dead_sessions)
                 {
+                    if (shutdown_called || !requests_queue)
+                        break;
                     LOG_INFO(log, "Found dead session {}, will try to close it", toHexString(dead_session));
                     Coordination::ZooKeeperRequestPtr request
                         = Coordination::ZooKeeperRequestFactory::instance().get(Coordination::OpNum::Close);
@@ -479,6 +512,8 @@ void KeeperDispatcher::deadSessionCleanThread()
                     request_info.create_time = getCurrentTimeMilliseconds();
                     {
                         std::lock_guard lock(push_request_mutex);
+                        if (shutdown_called || !requests_queue)
+                            break;
                         if (!requests_queue->push(std::move(request_info)))
                             throw Exception("Cannot push request to queue", ErrorCodes::SYSTEM_ERROR);
                     }

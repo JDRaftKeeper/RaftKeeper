@@ -34,6 +34,7 @@ class KeeperDispatcher : public std::enable_shared_from_this<KeeperDispatcher>
 {
 private:
     std::mutex push_request_mutex;
+    std::mutex shutdown_mutex;
     ptr<RequestsQueue> requests_queue;
     ThreadSafeQueue<ResponseForSession> responses_queue;
     std::atomic<bool> shutdown_called{false};
@@ -105,7 +106,6 @@ private:
 
     /// Clean dead sessions
     void deadSessionCleanThread();
-    void invokeResponseCallBack(int64_t session_id, const Coordination::ZooKeeperResponsePtr & response);
 
 public:
     KeeperDispatcher();
@@ -116,8 +116,11 @@ public:
 
     ~KeeperDispatcher() = default;
 
+    void invokeResponseCallBack(
+        int64_t session_id, const Coordination::ZooKeeperResponsePtr & response, CallbackOwnerId owner_id = 0);
+
     /// Push user requests
-    bool pushRequest(const Coordination::ZooKeeperRequestPtr & request, int64_t session_id);
+    bool pushRequest(const Coordination::ZooKeeperRequestPtr & request, int64_t session_id, CallbackOwnerId owner_id = 0);
 
     /// Push new session or update session request
     bool pushSessionRequest(const Coordination::ZooKeeperRequestPtr & request, int64_t internal_id);

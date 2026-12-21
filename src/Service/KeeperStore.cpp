@@ -1742,7 +1742,7 @@ void KeeperStore::processRequest(
         response->xid = zk_request->xid;
         response->zxid = new_last_zxid ? zxid.load() : fetchAndGetZxid();
 
-        set_response(responses_queue, ResponseForSession{session_id, response}, ignore_response);
+        set_response(responses_queue, ResponseForSession{session_id, response, request_for_session.owner_id}, ignore_response);
         return;
     }
     else if (isNewSessionRequest(zk_request->getOpNum()))
@@ -1757,7 +1757,7 @@ void KeeperStore::processRequest(
         new_session_resp->session_id = session_manager.getSessionID(new_session_req->session_timeout_ms);
         new_session_resp->success = true;
 
-        set_response(responses_queue, ResponseForSession{session_id, response}, ignore_response);
+        set_response(responses_queue, ResponseForSession{session_id, response, request_for_session.owner_id}, ignore_response);
         return;
     }
     else if (zk_request->getOpNum() == Coordination::OpNum::UpdateSession)
@@ -1780,7 +1780,7 @@ void KeeperStore::processRequest(
         {
             update_session_resp->success = true;
         }
-        set_response(responses_queue, ResponseForSession{session_id, response}, ignore_response);
+        set_response(responses_queue, ResponseForSession{session_id, response, request_for_session.owner_id}, ignore_response);
         return;
     }
 
@@ -1804,7 +1804,7 @@ void KeeperStore::processRequest(
         response->xid = zk_request->xid;
         response->zxid = zxid;
         LOG_TRACE(log, "heart beat for session {}", toHexString(session_id));
-        set_response(responses_queue, ResponseForSession{session_id, response}, ignore_response);
+        set_response(responses_queue, ResponseForSession{session_id, response, request_for_session.owner_id}, ignore_response);
     }
     else if (zk_request->getOpNum() == Coordination::OpNum::SetWatches)
     {
@@ -1837,7 +1837,7 @@ void KeeperStore::processRequest(
         set_response(responses_queue, watch_responses, ignore_response);
 
         /// no response for SetWatches request
-        set_response(responses_queue, ResponseForSession{session_id, response}, ignore_response);
+        set_response(responses_queue, ResponseForSession{session_id, response, request_for_session.owner_id}, ignore_response);
     }
     else if (zk_request->getOpNum() == Coordination::OpNum::MultiRead)
     {
@@ -1897,7 +1897,7 @@ void KeeperStore::processRequest(
         response->xid = zk_request->xid;
         response->zxid = zxid.load(); /// ponytail: MultiRead is always processed locally, never gets new_last_zxid
 
-        set_response(responses_queue, ResponseForSession{session_id, response}, ignore_response);
+        set_response(responses_queue, ResponseForSession{session_id, response, request_for_session.owner_id}, ignore_response);
     }
     else
     {
@@ -1936,7 +1936,7 @@ void KeeperStore::processRequest(
                 watch_manager.registerWatches(zk_request->getPath(), session_id, zk_request->getOpNum());
             }
             /// push response to queue
-            set_response(responses_queue, ResponseForSession{session_id, response}, ignore_response);
+            set_response(responses_queue, ResponseForSession{session_id, response, request_for_session.owner_id}, ignore_response);
         }
         else
         {
@@ -2007,7 +2007,7 @@ void KeeperStore::processRequest(
             }
 
             /// push response to queue
-            set_response(responses_queue, ResponseForSession{session_id, response}, ignore_response);
+            set_response(responses_queue, ResponseForSession{session_id, response, request_for_session.owner_id}, ignore_response);
         }
     }
 }
