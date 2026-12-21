@@ -78,7 +78,8 @@ NuRaftLogSegment::NuRaftLogSegment(const String & log_dir_, UInt64 first_index_,
 {
 }
 
-NuRaftLogSegment::NuRaftLogSegment(const String & log_dir_, UInt64 first_index_, const String & file_name_, const String & create_time_)
+NuRaftLogSegment::NuRaftLogSegment(
+    const String & log_dir_, UInt64 first_index_, const String & file_name_, const String & create_time_, LogEntryCodec write_codec_)
     : log_dir(log_dir_)
     , first_index(first_index_)
     , last_index(first_index_ - 1)
@@ -86,6 +87,7 @@ NuRaftLogSegment::NuRaftLogSegment(const String & log_dir_, UInt64 first_index_,
     , file_name(file_name_)
     , create_time(create_time_)
     , version(LogVersion::UNKNOWN)
+    , write_codec(write_codec_)
     , log(&(Poco::Logger::get("NuRaftLogSegment")))
 {
 }
@@ -386,7 +388,7 @@ UInt64 NuRaftLogSegment::appendEntry(const ptr<log_entry> & entry, std::atomic<U
     struct iovec vec[2];
 
     ptr<buffer> entry_buf;
-    ptr<buffer> on_disk_buf; /// [codec:1][body], written verbatim to file
+    ptr<buffer> on_disk_buf; /// [codec:1][body] for V2+, raw body for older versions
     char * data_in_buf;
     {
         if (!is_open || seg_fd  == -1)
@@ -399,34 +401,44 @@ UInt64 NuRaftLogSegment::appendEntry(const ptr<log_entry> & entry, std::atomic<U
         if (raw_body == nullptr || raw_body_size == 0)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Append log but it is empty");
 
-        LogEntryCodec used_codec = LogEntryCodec::RAW;
-        ptr<buffer> compressed;
-        if (write_codec == LogEntryCodec::ZSTD)
+        if (version >= LogVersion::V2)
         {
-            compressed = ZstdLogCodec::compress(raw_body, raw_body_size);
-            /// Fall back to raw if compression grew the payload (unusual but possible for tiny entries).
-            if (compressed && compressed->size() < raw_body_size)
-                used_codec = LogEntryCodec::ZSTD;
-            else
-                compressed = nullptr;
-        }
+            LogEntryCodec used_codec = LogEntryCodec::RAW;
+            ptr<buffer> compressed;
+            if (write_codec == LogEntryCodec::ZSTD)
+            {
+                compressed = ZstdLogCodec::compress(raw_body, raw_body_size);
+                /// Fall back to raw if compression grew the payload (unusual but possible for tiny entries).
+                if (compressed && compressed->size() < raw_body_size)
+                    used_codec = LogEntryCodec::ZSTD;
+                else
+                    compressed = nullptr;
+            }
 
-        if (used_codec == LogEntryCodec::ZSTD)
-        {
-            on_disk_buf = buffer::alloc(1 + compressed->size());
-            *on_disk_buf->data_begin() = static_cast<uint8_t>(used_codec);
-            memcpy(on_disk_buf->data_begin() + 1, compressed->data_begin(), compressed->size());
+            if (used_codec == LogEntryCodec::ZSTD)
+            {
+                on_disk_buf = buffer::alloc(1 + compressed->size());
+                *on_disk_buf->data_begin() = static_cast<uint8_t>(used_codec);
+                memcpy(on_disk_buf->data_begin() + 1, compressed->data_begin(), compressed->size());
+            }
+            else
+            {
+                on_disk_buf = buffer::alloc(1 + raw_body_size);
+                *on_disk_buf->data_begin() = static_cast<uint8_t>(LogEntryCodec::RAW);
+                memcpy(on_disk_buf->data_begin() + 1, raw_body, raw_body_size);
+            }
+
+            data_in_buf = reinterpret_cast<char *>(on_disk_buf->data_begin());
+            header.data_length = on_disk_buf->size();
         }
         else
         {
-            on_disk_buf = buffer::alloc(1 + raw_body_size);
-            *on_disk_buf->data_begin() = static_cast<uint8_t>(LogEntryCodec::RAW);
-            memcpy(on_disk_buf->data_begin() + 1, raw_body, raw_body_size);
+            /// V0/V1 payloads have no codec byte and are never compressed; loadEntry() reads them raw.
+            data_in_buf = raw_body;
+            header.data_length = raw_body_size;
         }
 
-        data_in_buf = reinterpret_cast<char *>(on_disk_buf->data_begin());
         header.term = entry->get_term();
-        header.data_length = on_disk_buf->size();
         header.data_crc = RK::getCRC32(data_in_buf, header.data_length);
 
         vec[0].iov_base = &header;
@@ -687,8 +699,19 @@ void LogSegmentStore::openNewSegmentIfNeeded()
     std::lock_guard write_lock(seg_mutex);
     if (open_segment)
     {
-        open_segment->close(true);
-        closed_segments.push_back(open_segment);
+        if (open_segment->firstIndex() > open_segment->lastIndex())
+        {
+            /// An empty open segment (e.g. a legacy V0/V1 segment rolled over before any append)
+            /// must be deleted rather than closed, otherwise close(true) would create a file with
+            /// an invalid range like log_N_(N-1)_... which fails validation on the next startup.
+            LOG_INFO(log, "Removing empty open log segment {}", open_segment->getFileName());
+            open_segment->remove();
+        }
+        else
+        {
+            open_segment->close(true);
+            closed_segments.push_back(open_segment);
+        }
         open_segment = nullptr;
     }
 
@@ -987,7 +1010,7 @@ void LogSegmentStore::loadSegmentMetaData()
         {
             if (open_segment)
                 throwFromErrno(ErrorCodes::CORRUPTED_LOG, "Find more than one open segment in {}", log_dir);
-            open_segment = cs_new<NuRaftLogSegment>(log_dir, first_index, file, String(create_time));
+            open_segment = cs_new<NuRaftLogSegment>(log_dir, first_index, file, String(create_time), write_codec);
         }
         else
         {
@@ -1095,7 +1118,7 @@ void LogSegmentStore::loadSegments()
         LOG_INFO(log, "Loading open segment {} ", log_dir, open_segment->getFileName());
         open_segment->load();
 
-        if (first_log_index.load() > open_segment->lastIndex())
+        if (open_segment->firstIndex() <= open_segment->lastIndex() && first_log_index.load() > open_segment->lastIndex())
         {
             throw Exception(
                 ErrorCodes::CORRUPTED_LOG,

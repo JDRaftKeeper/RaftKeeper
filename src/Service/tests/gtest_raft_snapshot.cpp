@@ -1,3 +1,4 @@
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <Service/ACLMap.h>
@@ -23,6 +24,7 @@ namespace RK
 namespace ErrorCodes
 {
     extern const int SNAPSHOT_OBJECT_INCOMPLETE;
+    extern const int GAP_BETWEEN_SNAPSHOT_AND_LOG;
 }
 
 ptr<buffer> createSessionLog(int64_t session_timeout_ms)
@@ -1023,9 +1025,94 @@ TEST(RaftSnapshot, CorruptLatestSnapshotFallsBackToOlder)
         // last_committed_idx should match snapshot A
         EXPECT_EQ(machine.last_commit_index(), 500);
 
+        // The corrupt newer snapshot must have been discarded, so last_snapshot is the applied one.
+        auto last_snapshot = machine.last_snapshot();
+        ASSERT_NE(last_snapshot, nullptr);
+        EXPECT_EQ(last_snapshot->get_last_log_idx(), 500);
+
         machine.shutdown();
     }
 
     cleanDirectory(snap_dir);
     cleanDirectory(log_dir);
+}
+
+TEST(RaftSnapshot, FallbackGapFailsFast)
+{
+    String snap_dir(SNAP_DIR + "/fallback_gap_replay");
+    /// Keep the same log dir as the following state-machine tests: LogSegmentStore keeps a
+    /// process-wide singleton path, so a different path here would leak into later tests.
+    String log_dir(LOG_DIR + "/6");
+    cleanDirectory(snap_dir);
+    cleanDirectory(log_dir);
+
+    RaftSettingsPtr raft_settings = RaftSettings::getDefault();
+    const UInt32 object_node_size = 100000;
+
+    /// Complete snapshot at index 5 (root + metadata counters).
+    {
+        KeeperSnapshotManager snap_mgr(snap_dir, 3, object_node_size);
+        ptr<cluster_config> config = cs_new<cluster_config>(1, 0);
+        KeeperStore store(raft_settings->dead_session_check_period_ms);
+        store.getSessionID(3000);
+        snapshot meta(5, 1, config);
+        snap_mgr.createSnapshot(meta, store, store.getZxid(), store.getSessionIDCounter());
+    }
+
+    /// Retained logs 10..12; log store starts past snapshot + 1.
+    auto log_store = cs_new<NuRaftFileLogStore>(log_dir, true, FsyncMode::FSYNC, 1000, 100);
+    for (int i = 1; i <= 12; ++i)
+    {
+        String path = "/replay_" + std::to_string(i);
+        String data(500, 'x');
+        appendToLogStore(log_store, createLog(1, path, data), 1);
+    }
+    ASSERT_TRUE(log_store->compact(9));
+    ASSERT_EQ(log_store->start_index(), 10u);
+    ASSERT_EQ(log_store->next_slot(), 13u);
+
+    KeeperResponsesQueue queue;
+    std::mutex new_session_id_callback_mutex;
+    std::unordered_map<int64_t, ptr<std::condition_variable>> new_session_id_callback;
+
+    auto writePreviousCommittedIndex = [&](uint64_t previous)
+    {
+        std::ofstream out(log_dir + "/last_committed_index.bin", std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(&previous), sizeof(previous));
+        ASSERT_TRUE(out.good());
+    };
+
+    /// Both previous committed index 12 and 7 still have a gap: snapshot idx 5 needs replay
+    /// from 6, but the log store starts at 10. Startup must fail fast instead of proceeding empty.
+    for (uint64_t previous : {uint64_t{12}, uint64_t{7}})
+    {
+        writePreviousCommittedIndex(previous);
+
+        bool threw_gap = false;
+        try
+        {
+            NuRaftStateMachine machine(
+                queue,
+                raft_settings,
+                snap_dir,
+                log_dir,
+                10, /* snapshot_create_interval */
+                3, /* keep_max_snapshot_count */
+                new_session_id_callback_mutex,
+                new_session_id_callback,
+                log_store);
+            machine.shutdown();
+        }
+        catch (const RK::Exception & e)
+        {
+            threw_gap = true;
+            EXPECT_EQ(e.code(), ErrorCodes::GAP_BETWEEN_SNAPSHOT_AND_LOG);
+        }
+        EXPECT_TRUE(threw_gap) << "Expected GAP_BETWEEN_SNAPSHOT_AND_LOG for previous committed index " << previous;
+    }
+
+    cleanDirectory(snap_dir);
+    cleanDirectory(log_dir);
+    /// Drop the process-wide LogSegmentStore holding removed segment handles.
+    LogSegmentStore::getInstance(LOG_DIR + "/6", true);
 }

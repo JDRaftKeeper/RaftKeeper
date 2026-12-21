@@ -73,10 +73,12 @@ NuRaftStateMachine::NuRaftStateMachine(
         LOG_INFO(log, "Found {} snapshots from disk, trying from newest to oldest", snapshots_count);
 
         bool loaded = false;
+        std::vector<ptr<snapshot>> failed_snapshots;
         const auto & snapshots = snap_mgr->getSnapshots();
         for (auto it = snapshots.rbegin(); it != snapshots.rend(); ++it)
         {
             auto current_meta = it->second->getSnapshotMeta();
+            bool applied = false;
             try
             {
                 LOG_INFO(
@@ -84,37 +86,7 @@ NuRaftStateMachine::NuRaftStateMachine(
                     "Trying to load snapshot with last_log_term {}, last_log_idx {}",
                     current_meta->get_last_log_term(),
                     current_meta->get_last_log_idx());
-                if (applySnapshotImpl(*current_meta))
-                {
-                    /// Verify the log store can bridge from this snapshot to the last committed index.
-                    /// If logs between snapshot and last committed have been compacted, this snapshot
-                    /// is too old to be useful. Older snapshots have smaller last_log_idx, so the gap
-                    /// can only widen — abort the fallback loop instead of trying older snapshots.
-                    if (previous_last_commit_id > last_committed_idx && log_store_)
-                    {
-                        ulong log_start = log_store_->start_index();
-                        if (last_committed_idx + 1 < log_start)
-                        {
-                            LOG_WARNING(
-                                log,
-                                "Snapshot at last_log_idx {} requires log replay from {} but log store starts at {}. "
-                                "Older snapshots would only widen the gap, aborting fallback.",
-                                last_committed_idx.load(),
-                                last_committed_idx + 1,
-                                log_start);
-                            store.reset();
-                            last_committed_idx = 0;
-                            break;
-                        }
-                    }
-
-                    loaded = true;
-                    LOG_INFO(
-                        log,
-                        "Successfully loaded snapshot with last_log_idx {}",
-                        current_meta->get_last_log_idx());
-                    break;
-                }
+                applied = applySnapshotImpl(*current_meta);
             }
             catch (const Exception & e)
             {
@@ -123,9 +95,66 @@ NuRaftStateMachine::NuRaftStateMachine(
                     "Failed to load snapshot at last_log_idx {}: {}. Trying older snapshot.",
                     current_meta->get_last_log_idx(),
                     e.displayText());
+                failed_snapshots.push_back(current_meta);
                 store.reset();
                 last_committed_idx = 0;
+                continue;
             }
+
+            if (!applied)
+            {
+                LOG_WARNING(
+                    log,
+                    "Failed to load snapshot at last_log_idx {}: applySnapshotImpl returned false. Trying older snapshot.",
+                    current_meta->get_last_log_idx());
+                failed_snapshots.push_back(current_meta);
+                store.reset();
+                last_committed_idx = 0;
+                continue;
+            }
+
+            /// Verify the log store can bridge from this snapshot to the last committed index.
+            /// If logs between snapshot and last committed have been compacted, the node cannot
+            /// safely replay or start from empty state, so fail fast. Older snapshots have a
+            /// smaller last_log_idx; trying them would only widen the gap.
+            if (log_store_)
+            {
+                ulong snapshot_last_log_idx = last_committed_idx.load();
+                ulong required_replay_start = snapshot_last_log_idx + 1;
+                ulong log_start = log_store_->start_index();
+                if (required_replay_start < log_start)
+                {
+                    LOG_ERROR(
+                        log,
+                        "Snapshot at last_log_idx {} requires log replay from {} but log store starts at {} "
+                        "(previous last commit idx {}). Older snapshots would only widen the gap, aborting startup.",
+                        snapshot_last_log_idx,
+                        required_replay_start,
+                        log_start,
+                        previous_last_commit_id);
+                    throw Exception(
+                        ErrorCodes::GAP_BETWEEN_SNAPSHOT_AND_LOG,
+                        "There is a gap between snapshot and log store: snapshot last_log_idx {}, required replay start {}, "
+                        "log store start index {}, previous_last_commit_id {}",
+                        snapshot_last_log_idx,
+                        required_replay_start,
+                        log_start,
+                        previous_last_commit_id);
+                }
+            }
+
+            loaded = true;
+            LOG_INFO(
+                log,
+                "Successfully loaded snapshot with last_log_idx {}",
+                current_meta->get_last_log_idx());
+            break;
+        }
+
+        for (const auto & failed_meta : failed_snapshots)
+        {
+            LOG_INFO(log, "Discarding failed snapshot at last_log_idx {} from snapshot manager", failed_meta->get_last_log_idx());
+            snap_mgr->discardSnapshot(*failed_meta);
         }
 
         if (!loaded)
