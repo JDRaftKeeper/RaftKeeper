@@ -17,8 +17,35 @@ using namespace RK;
 using namespace Coordination;
 using namespace nuraft;
 
+namespace RK
+{
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_SNAPSHOT;
+    extern const int SNAPSHOT_OBJECT_INCOMPLETE;
+}
+}
+
 namespace
 {
+
+template <typename F>
+void expectErrorCode(F && f, int expected)
+{
+    try
+    {
+        f();
+        FAIL() << "Expected RK::Exception with code " << expected;
+    }
+    catch (const RK::Exception & e)
+    {
+        EXPECT_EQ(e.code(), expected);
+    }
+    catch (...)
+    {
+        FAIL() << "Unexpected exception type";
+    }
+}
 
 String readFile(const String & path)
 {
@@ -310,6 +337,37 @@ TEST_F(SnapshotFormatTest, InvalidAndTruncatedHeadersAreRejected)
         writeFile(metadata_path, original.substr(0, size));
         KeeperStore restored(500);
         EXPECT_THROW(writer.loadLatestSnapshot(restored), RK::Exception);
+    }
+}
+
+TEST_F(SnapshotFormatTest, RejectsOversizedBatchBeforeAllocation)
+{
+    snapshot meta(1, 1, config, store.getNodesCount());
+    KeeperSnapshotStore writer(dir, meta, 100, 1, SnapshotVersion::V4);
+    writer.init();
+    writer.createObjects(store, store.getZxid(), store.getSessionIDCounter());
+    auto metadata_path = writer.getObjectPaths().at(1);
+    auto original = readFile(metadata_path);
+
+    /// Corrupted SnapHead magic makes the parser fall back to headerless V0;
+    /// the magic bytes are then interpreted as a huge batch data_length.
+    {
+        auto corrupted = original;
+        corrupted[0] ^= 1;
+        writeFile(metadata_path, corrupted);
+        KeeperStore restored(500);
+        expectErrorCode([&] { writer.loadLatestSnapshot(restored); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+    }
+
+    /// A valid V4 header with a corrupted batch data_length must fail with
+    /// CORRUPTED_SNAPSHOT instead of attempting a multi-GiB allocation.
+    {
+        auto corrupted = original;
+        for (size_t i = 16; i < 20; ++i)
+            corrupted[i] = static_cast<char>(0xFF);
+        writeFile(metadata_path, corrupted);
+        KeeperStore restored(500);
+        expectErrorCode([&] { writer.loadLatestSnapshot(restored); }, ErrorCodes::CORRUPTED_SNAPSHOT);
     }
 }
 

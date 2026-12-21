@@ -493,6 +493,19 @@ void KeeperSnapshotStore::parseObject(KeeperStore & store, String obj_path, Buck
 
         parseBatchHeader(snap_fs, header);
 
+        /// Reject corrupted batch headers before allocating based on data_length.
+        if (read_size > file_size || SnapshotBatchHeader::HEADER_SIZE > file_size - read_size
+            || header.data_length > file_size - read_size - SnapshotBatchHeader::HEADER_SIZE)
+        {
+            throw Exception(
+                ErrorCodes::CORRUPTED_SNAPSHOT,
+                "Snapshot object {} batch exceeds file bounds: offset {}, data_length {}, file_size {}",
+                obj_path,
+                read_size,
+                header.data_length,
+                file_size);
+        }
+
         checksum = updateCheckSum(checksum, header.data_crc);
         String body_string(header.data_length, '0');
         char * body_buf = body_string.data();
