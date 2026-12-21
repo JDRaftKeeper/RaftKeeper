@@ -1,3 +1,5 @@
+#include <set>
+
 #include <gtest/gtest.h>
 
 #include <Service/KeeperStore.h>
@@ -35,6 +37,60 @@ protected:
         auto response = process(request);
         ASSERT_NE(response, nullptr);
         ASSERT_EQ(response->error, Error::ZOK);
+    }
+
+    std::vector<ResponseForSession> processAll(const ZooKeeperRequestPtr & request)
+    {
+        request->xid = ++xid;
+        KeeperStore::KeeperResponsesQueue responses;
+        store.processRequest(responses, {request, session_id, xid});
+        std::vector<ResponseForSession> result;
+        ResponseForSession response;
+        while (responses.tryPop(response))
+            result.push_back(std::move(response));
+        return result;
+    }
+
+    void registerExistsWatch(const String & path)
+    {
+        auto request = std::make_shared<ZooKeeperExistsRequest>();
+        request->path = path;
+        request->has_watch = true;
+        auto responses = processAll(request);
+        ASSERT_EQ(responses.size(), 1u);
+        ASSERT_TRUE(responses[0].response->error == Error::ZOK || responses[0].response->error == Error::ZNONODE);
+    }
+
+    void registerChildWatch(const String & path)
+    {
+        auto request = std::make_shared<ZooKeeperListRequest>();
+        request->path = path;
+        request->has_watch = true;
+        auto responses = processAll(request);
+        ASSERT_EQ(responses.size(), 1u);
+        ASSERT_EQ(responses[0].response->error, Error::ZOK);
+    }
+
+    static ZooKeeperRequestPtr makeCreateRequest(const String & path, bool not_exists)
+    {
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        request->data = "data";
+        request->not_exists = not_exists;
+        return request;
+    }
+
+    using WatchEvents = std::multiset<std::pair<String, int>>;
+
+    static WatchEvents collectWatchEvents(const std::vector<ResponseForSession> & responses)
+    {
+        WatchEvents events;
+        for (const auto & response : responses)
+        {
+            if (const auto * watch = dynamic_cast<const ZooKeeperWatchResponse *>(response.response.get()))
+                events.emplace(watch->path, watch->type);
+        }
+        return events;
     }
 };
 
@@ -240,4 +296,83 @@ TEST_F(KeeperStoreTest, CheckStatDefaultsToWildcards)
     auto response = process(request);
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(response->error, Error::ZOK);
+}
+
+TEST_F(KeeperStoreTest, CreateIfNotExistsFiresWatches)
+{
+    create("/parent");
+    registerExistsWatch("/parent/new");
+    registerChildWatch("/parent");
+
+    auto responses = processAll(makeCreateRequest("/parent/new", /*not_exists=*/true));
+    ASSERT_FALSE(responses.empty());
+    EXPECT_EQ(responses.back().response->error, Error::ZOK);
+    EXPECT_NE(store.getNode("/parent/new"), nullptr);
+
+    const auto events = collectWatchEvents(responses);
+    EXPECT_EQ(events.count({"/parent/new", Event::CREATED}), 1u);
+    EXPECT_EQ(events.count({"/parent", Event::CHILD}), 1u);
+    EXPECT_EQ(events.size(), 2u);
+}
+
+TEST_F(KeeperStoreTest, CreateIfNotExistsExistingDoesNotFireWatches)
+{
+    create("/parent");
+    create("/parent/existing", "original");
+    registerExistsWatch("/parent/existing");
+    registerChildWatch("/parent");
+
+    auto responses = processAll(makeCreateRequest("/parent/existing", /*not_exists=*/true));
+    ASSERT_EQ(responses.size(), 1u);
+    EXPECT_EQ(responses.back().response->error, Error::ZOK);
+    EXPECT_TRUE(collectWatchEvents(responses).empty());
+    ASSERT_NE(store.getNode("/parent/existing"), nullptr);
+    EXPECT_EQ(store.getNode("/parent/existing")->data, "original");
+}
+
+TEST_F(KeeperStoreTest, MultiCreateIfNotExistsFiresOnlyForActuallyCreatedNodes)
+{
+    create("/mparent");
+    create("/mparent/existing", "original");
+    registerExistsWatch("/mparent/existing");
+    registerExistsWatch("/mparent/new");
+    registerChildWatch("/mparent");
+
+    auto multi = std::make_shared<ZooKeeperMultiRequest>();
+    multi->operation_type = ZooKeeperMultiRequest::OperationType::Write;
+    multi->requests.push_back(makeCreateRequest("/mparent/existing", /*not_exists=*/true));
+    multi->requests.push_back(makeCreateRequest("/mparent/new", /*not_exists=*/true));
+
+    auto responses = processAll(multi);
+    ASSERT_FALSE(responses.empty());
+    ASSERT_EQ(responses.back().response->error, Error::ZOK);
+    auto & multi_response = dynamic_cast<ZooKeeperMultiResponse &>(*responses.back().response);
+    ASSERT_EQ(multi_response.responses.size(), 2u);
+    EXPECT_EQ(multi_response.responses[0]->error, Error::ZOK);
+    EXPECT_EQ(multi_response.responses[1]->error, Error::ZOK);
+    ASSERT_NE(store.getNode("/mparent/new"), nullptr);
+    EXPECT_EQ(store.getNode("/mparent/existing")->data, "original");
+
+    const auto events = collectWatchEvents(responses);
+    EXPECT_EQ(events.count({"/mparent/new", Event::CREATED}), 1u);
+    EXPECT_EQ(events.count({"/mparent/existing", Event::CREATED}), 0u);
+    EXPECT_EQ(events.count({"/mparent", Event::CHILD}), 1u);
+    EXPECT_EQ(events.size(), 2u);
+}
+
+TEST_F(KeeperStoreTest, CreateStillFiresWatches)
+{
+    create("/cparent");
+    registerExistsWatch("/cparent/new");
+    registerChildWatch("/cparent");
+
+    auto responses = processAll(makeCreateRequest("/cparent/new", /*not_exists=*/false));
+    ASSERT_FALSE(responses.empty());
+    EXPECT_EQ(responses.back().response->error, Error::ZOK);
+    EXPECT_EQ(responses.back().response->getOpNum(), OpNum::Create);
+
+    const auto events = collectWatchEvents(responses);
+    EXPECT_EQ(events.count({"/cparent/new", Event::CREATED}), 1u);
+    EXPECT_EQ(events.count({"/cparent", Event::CHILD}), 1u);
+    EXPECT_EQ(events.size(), 2u);
 }

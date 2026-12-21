@@ -430,7 +430,7 @@ def test_multi_read():
         close_zk_clients([genuine_zk, fake_zk])
 
 
-def test_create_if_not_exists():
+def test_create_if_not_exists(started_cluster):
     fake_zk = None
     try:
         fake_zk = get_fake_zk(True)
@@ -443,6 +443,31 @@ def test_create_if_not_exists():
         fake_zk.create_if_not_exists ('/test_create_if_not_exists/1')
 
         assert(list(sorted(fake_zk.get_children('/test_create_if_not_exists'))) == ['0', '1'])
+
+        # A real CreateIfNotExists create must fire the same data/child watches as Create.
+        watch_path = '/test_create_if_not_exists/watch_created'
+        events = []
+
+        def data_watch(event):
+            events.append((event.path, event.type))
+
+        def child_watch(event):
+            events.append((event.path, event.type))
+
+        fake_zk.exists(watch_path, watch=data_watch)
+        fake_zk.get_children('/test_create_if_not_exists', watch=child_watch)
+        fake_zk.create_if_not_exists(watch_path)
+        time.sleep(2)
+        assert (watch_path, 'CREATED') in events
+        assert ('/test_create_if_not_exists', 'CHILD') in events
+
+        # A no-op CreateIfNotExists on an existing node must not fire watches.
+        events.clear()
+        fake_zk.exists(watch_path, watch=data_watch)
+        fake_zk.get_children('/test_create_if_not_exists', watch=child_watch)
+        fake_zk.create_if_not_exists(watch_path)
+        time.sleep(1)
+        assert events == []
 
     finally:
         close_zk_clients([fake_zk])

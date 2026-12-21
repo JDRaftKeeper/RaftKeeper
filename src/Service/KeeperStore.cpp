@@ -235,6 +235,11 @@ struct StoreRequestCreate final : public StoreRequest
 {
     using StoreRequest::StoreRequest;
 
+    /// Filled by process(): true only when a node was actually created.
+    /// CreateIfNotExists returns ZOK for an existing node, so watch firing
+    /// must check this to avoid a spurious CREATED event.
+    mutable bool created = false;
+
     bool checkAuth(KeeperStore & store, int64_t session_id) const override
     {
         auto parent_path = getParentPath(zk_request->getPath());
@@ -377,6 +382,8 @@ struct StoreRequestCreate final : public StoreRequest
 
         if (request.is_ephemeral)
             store.addEphemeralNode(session_id, path_created);
+
+        created = true;
 
         undo = [&store,
                 session_id,
@@ -1963,6 +1970,13 @@ void KeeperStore::processRequest(
                                 = multi_txn ? dynamic_cast<const StoreRequestRemove *>(multi_txn->concrete_requests[i].get()) : nullptr;
                             if (sub_remove && !sub_remove->removed)
                                 continue;
+                            /// CreateIfNotExists sub-op returns ZOK for an existing node
+                            /// without creating anything — must not fire a spurious CREATED
+                            /// watch for it.
+                            const auto * sub_create
+                                = multi_txn ? dynamic_cast<const StoreRequestCreate *>(multi_txn->concrete_requests[i].get()) : nullptr;
+                            if (sub_create && !sub_create->created)
+                                continue;
                             auto watch_responses = watch_manager.processWatches(sub_zk_request->getPath(), sub_zk_request->getOpNum());
                             if (!watch_responses.empty())
                             {
@@ -1988,12 +2002,14 @@ void KeeperStore::processRequest(
                     }
                     else
                     {
-                        /// TryRemove succeeds (ZOK) without deleting anything when the
-                        /// node is missing — must not fire a spurious DELETED watch.
+                        /// TryRemove and CreateIfNotExists can succeed (ZOK) without
+                        /// mutating anything — must not fire spurious watches.
                         const auto * remove_request = dynamic_cast<const StoreRequestRemove *>(store_request.get());
                         const bool actually_removed = !remove_request || remove_request->removed;
+                        const auto * create_request = dynamic_cast<const StoreRequestCreate *>(store_request.get());
+                        const bool actually_created = !create_request || create_request->created;
 
-                        if (actually_removed)
+                        if (actually_removed && actually_created)
                         {
                             auto watch_responses = watch_manager.processWatches(zk_request->getPath(), zk_request->getOpNum());
                             if (!watch_responses.empty())
