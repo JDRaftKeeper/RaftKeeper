@@ -21,6 +21,7 @@ namespace ErrorCodes
 
 std::mutex ConnectionHandler::conns_mutex;
 std::unordered_set<ConnectionHandler *> ConnectionHandler::connections;
+std::atomic<uint64_t> ConnectionHandler::next_owner_id{0};
 
 
 void ConnectionHandler::registerConnection(ConnectionHandler * conn)
@@ -54,7 +55,8 @@ void ConnectionHandler::resetConnsStats()
 }
 
 ConnectionHandler::ConnectionHandler(Context & global_context_, StreamSocket & socket_, SocketReactor & reactor_)
-    : log(&Logger::get("ConnectionHandler"))
+    : owner_id(next_owner_id.fetch_add(1, std::memory_order_relaxed) + 1)
+    , log(&Logger::get("ConnectionHandler"))
     , sock(socket_)
     , peer(socket_.peerAddress().toString())
     , reactor(reactor_)
@@ -477,9 +479,17 @@ Coordination::OpNum ConnectionHandler::receiveHandshake(int32_t handshake_req_le
         update_session_req->xid = Coordination::UPDATE_SESSION_XID;
     }
 
-    auto response_callback = [this](const Coordination::ZooKeeperResponsePtr & response) { sendSessionResponseToClient(response); };
-    keeper_dispatcher->registerSessionResponseCallback(id, response_callback);
     internal_id = id;
+    handshake_opnum = opnum;
+    auto guard = callback_guard;
+    auto response_callback = [this, guard](const Coordination::ZooKeeperResponsePtr & response)
+    {
+        std::lock_guard lock(guard->mutex);
+        if (!guard->alive)
+            return;
+        sendSessionResponseToClient(response);
+    };
+    keeper_dispatcher->registerSessionResponseCallback(opnum, id, owner_id, response_callback);
 
     if (!keeper_dispatcher->pushSessionRequest(request, id))
         throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Session {} already disconnected", toHexString(session_id.load()));
@@ -646,11 +656,16 @@ void ConnectionHandler::sendSessionResponseToClient(const Coordination::ZooKeepe
         session_id = sid;
         handshake_done = true;
 
-        keeper_dispatcher->unRegisterSessionResponseCallbackWithoutLock(id);
-        auto response_callback = [this](const Coordination::ZooKeeperResponsePtr & response_) { pushUserResponseToSendingQueue(response_); };
-
-        bool is_reconnected = response->getOpNum() == Coordination::OpNum::UpdateSession;
-        keeper_dispatcher->registerUserResponseCallBackWithoutLock(sid, response_callback, is_reconnected);
+        keeper_dispatcher->unRegisterSessionResponseCallbackWithoutLock(response->getOpNum(), id, owner_id);
+        auto guard = callback_guard;
+        auto response_callback = [this, guard](const Coordination::ZooKeeperResponsePtr & response_)
+        {
+            std::lock_guard lock(guard->mutex);
+            if (!guard->alive)
+                return;
+            pushUserResponseToSendingQueue(response_);
+        };
+        keeper_dispatcher->registerUserResponseCallBackWithoutLock(sid, owner_id, response_callback);
     }
 
     // Send response to client
@@ -742,12 +757,18 @@ void ConnectionHandler::updateStats(const Coordination::ZooKeeperResponsePtr & r
 
 void ConnectionHandler::destroyMe()
 {
+    /// Wait for any in-flight callback and stop callbacks from touching `this`.
+    {
+        auto guard = callback_guard;
+        std::lock_guard lock(guard->mutex);
+        guard->alive = false;
+    }
+
+    /// Unregister by owner so a newer connection's callback is never removed.
     if (session_id)
-        keeper_dispatcher->unregisterUserResponseCallBack(session_id);
-    if (!handshake_done)
-        keeper_dispatcher->unRegisterSessionResponseCallback(internal_id);
-    else
-        keeper_dispatcher->unRegisterSessionResponseCallback(session_id);
+        keeper_dispatcher->unregisterUserResponseCallBack(session_id, owner_id);
+    if (internal_id && (handshake_opnum == Coordination::OpNum::NewSession || handshake_opnum == Coordination::OpNum::UpdateSession))
+        keeper_dispatcher->unRegisterSessionResponseCallback(handshake_opnum, internal_id, owner_id);
 
     delete this;
 }

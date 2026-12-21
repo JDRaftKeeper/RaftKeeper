@@ -22,6 +22,7 @@
 #include <Service/RequestForwarder.h>
 #include <Service/RequestProcessor.h>
 #include <Service/RequestsQueue.h>
+#include <Service/ResponseCallbackTable.h>
 #include <Service/Settings.h>
 
 namespace RK
@@ -39,14 +40,14 @@ private:
 
     /// Response callback which will send response to IO handler. Key is session_id
     /// which are local session which are directly connected to the node.
-    using UserResponseCallbacks = std::unordered_map<int64_t, ZooKeeperResponseCallback>;
-    UserResponseCallbacks user_response_callbacks;
+    using ResponseCallbacks = ResponseCallbackTable<int64_t, ZooKeeperResponseCallback>::Map;
+    ResponseCallbacks user_response_callbacks;
     std::shared_mutex response_callbacks_mutex;
 
-    /// Just like user_response_callbacks, but only concerns new session or update session requests.
-    /// For new session request the key is internal_id, for update session request the key is session id.
-    using SessionResponseCallbacks = std::unordered_map<int64_t, ZooKeeperResponseCallback>;
-    SessionResponseCallbacks session_response_callbacks;
+    /// Pending new/update session handshakes. Separate maps keep a NewSession
+    /// internal id from colliding with an UpdateSession session id.
+    ResponseCallbacks new_session_response_callbacks;
+    ResponseCallbacks update_session_response_callbacks;
 
     struct PairHash
     {
@@ -129,14 +130,15 @@ public:
     void unRegisterForwarderResponseCallBack(ForwardClientId client_id);
 
     /// Register response callback for user request
-    void registerUserResponseCallBackWithoutLock(int64_t session_id, ZooKeeperResponseCallback callback, bool is_reconnected = false);
-    void unregisterUserResponseCallBack(int64_t session_id);
-    void unregisterUserResponseCallBackWithoutLock(int64_t session_id);
+    void registerUserResponseCallBackWithoutLock(int64_t session_id, CallbackOwnerId owner_id, ZooKeeperResponseCallback callback);
+    void unregisterUserResponseCallBack(int64_t session_id, CallbackOwnerId owner_id);
+    void unregisterUserResponseCallBackWithoutLock(int64_t session_id, CallbackOwnerId owner_id);
 
     /// Register response callback for new session or update session request
-    void registerSessionResponseCallback(int64_t id, ZooKeeperResponseCallback callback);
-    void unRegisterSessionResponseCallback(int64_t id);
-    void unRegisterSessionResponseCallbackWithoutLock(int64_t id);
+    void registerSessionResponseCallback(
+        Coordination::OpNum opnum, int64_t id, CallbackOwnerId owner_id, ZooKeeperResponseCallback callback);
+    void unRegisterSessionResponseCallback(Coordination::OpNum opnum, int64_t id, CallbackOwnerId owner_id);
+    void unRegisterSessionResponseCallbackWithoutLock(Coordination::OpNum opnum, int64_t id, CallbackOwnerId owner_id);
 
     bool isLocalSession(int64_t session_id);
 

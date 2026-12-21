@@ -125,12 +125,13 @@ void KeeperDispatcher::invokeResponseCallBack(int64_t session_id, const Coordina
     /// session request
     if (unlikely(isSessionRequest(response->getOpNum())))
     {
-        /// We should use write-lock here for the callback will modify session_response_callbacks
+        /// We should use write-lock here for the callback will modify session response callbacks.
         std::unique_lock<std::shared_mutex> write_lock(response_callbacks_mutex);
-        auto session_writer = session_response_callbacks.find(session_id); /// TODO session id == internal id?
-        if (session_writer == session_response_callbacks.end())
+        auto & callbacks = isNewSessionRequest(response->getOpNum()) ? new_session_response_callbacks : update_session_response_callbacks;
+        auto session_writer = callbacks.find(session_id);
+        if (session_writer == callbacks.end())
             return;
-        session_writer->second(response);
+        session_writer->second.callback(response);
     }
     /// user request
     else
@@ -140,12 +141,13 @@ void KeeperDispatcher::invokeResponseCallBack(int64_t session_id, const Coordina
         if (session_writer == user_response_callbacks.end())
             return;
 
-        session_writer->second(response);
+        const auto owner_id = session_writer->second.owner_id;
+        session_writer->second.callback(response);
         /// Session closed, no more writes
         if (response->xid != Coordination::WATCH_XID && response->getOpNum() == Coordination::OpNum::Close)
         {
             read_lock.unlock();
-            unregisterUserResponseCallBack(session_id);
+            unregisterUserResponseCallBack(session_id, owner_id);
         }
     }
 }
@@ -343,7 +345,8 @@ void KeeperDispatcher::shutdown()
         }
         std::unique_lock<std::shared_mutex> write_lock(response_callbacks_mutex);
         user_response_callbacks.clear();
-        session_response_callbacks.clear();
+        new_session_response_callbacks.clear();
+        update_session_response_callbacks.clear();
     }
     catch (...)
     {
@@ -353,49 +356,62 @@ void KeeperDispatcher::shutdown()
     LOG_INFO(log, "Dispatcher shut down");
 }
 
-void KeeperDispatcher::registerSessionResponseCallback(int64_t id, ZooKeeperResponseCallback callback)
+void KeeperDispatcher::registerSessionResponseCallback(
+    Coordination::OpNum opnum, int64_t id, CallbackOwnerId owner_id, ZooKeeperResponseCallback callback)
 {
-    LOG_DEBUG(log, "Register session response callback {}", toHexString(id));
+    LOG_DEBUG(
+        log, "Register {} response callback id {} for connection {}", Coordination::toString(opnum), toHexString(id), owner_id);
     std::unique_lock<std::shared_mutex> write_lock(response_callbacks_mutex);
-    if (!session_response_callbacks.try_emplace(id, callback).second)
-        throw Exception(RK::ErrorCodes::LOGICAL_ERROR, "Session response callback with id {} has already registered", toHexString(id));
+    auto & callbacks = isNewSessionRequest(opnum) ? new_session_response_callbacks : update_session_response_callbacks;
+    if (ResponseCallbackTable<int64_t, ZooKeeperResponseCallback>::insertOrReplace(callbacks, id, owner_id, std::move(callback)))
+    {
+        LOG_WARNING(
+            log,
+            "Replacing pending {} response callback id {} with connection {}",
+            Coordination::toString(opnum),
+            toHexString(id),
+            owner_id);
+    }
 }
 
-void KeeperDispatcher::unRegisterSessionResponseCallback(int64_t id)
+void KeeperDispatcher::unRegisterSessionResponseCallback(Coordination::OpNum opnum, int64_t id, CallbackOwnerId owner_id)
 {
     std::unique_lock<std::shared_mutex> write_lock(response_callbacks_mutex);
-    unRegisterSessionResponseCallbackWithoutLock(id);
+    unRegisterSessionResponseCallbackWithoutLock(opnum, id, owner_id);
 }
 
-void KeeperDispatcher::unRegisterSessionResponseCallbackWithoutLock(int64_t id)
+void KeeperDispatcher::unRegisterSessionResponseCallbackWithoutLock(Coordination::OpNum opnum, int64_t id, CallbackOwnerId owner_id)
 {
-    LOG_DEBUG(log, "Unregister session response callback {}", toHexString(id));
-    auto it = session_response_callbacks.find(id);
-    if (it != session_response_callbacks.end())
-        session_response_callbacks.erase(it);
+    LOG_DEBUG(
+        log, "Unregister {} response callback id {} for connection {}", Coordination::toString(opnum), toHexString(id), owner_id);
+    auto & callbacks = isNewSessionRequest(opnum) ? new_session_response_callbacks : update_session_response_callbacks;
+    ResponseCallbackTable<int64_t, ZooKeeperResponseCallback>::eraseIfOwner(callbacks, id, owner_id);
 }
 
-void KeeperDispatcher::registerUserResponseCallBackWithoutLock(int64_t session_id, ZooKeeperResponseCallback callback, bool is_reconnected)
+void KeeperDispatcher::registerUserResponseCallBackWithoutLock(
+    int64_t session_id, CallbackOwnerId owner_id, ZooKeeperResponseCallback callback)
 {
     if (session_id == 0)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Session id cannot be 0");
 
-    if (!user_response_callbacks.try_emplace(session_id, callback).second && !is_reconnected)
-        throw Exception(RK::ErrorCodes::LOGICAL_ERROR, "Session with id {} already registered in dispatcher", toHexString(session_id));
+    if (ResponseCallbackTable<int64_t, ZooKeeperResponseCallback>::insertOrReplace(
+            user_response_callbacks, session_id, owner_id, std::move(callback)))
+    {
+        LOG_WARNING(
+            log, "Replacing user response callback for session {} with connection {}", toHexString(session_id), owner_id);
+    }
 }
 
-void KeeperDispatcher::unregisterUserResponseCallBack(int64_t session_id)
+void KeeperDispatcher::unregisterUserResponseCallBack(int64_t session_id, CallbackOwnerId owner_id)
 {
     std::unique_lock<std::shared_mutex> write_lock(response_callbacks_mutex);
-    unregisterUserResponseCallBackWithoutLock(session_id);
+    unregisterUserResponseCallBackWithoutLock(session_id, owner_id);
 }
 
-void KeeperDispatcher::unregisterUserResponseCallBackWithoutLock(int64_t session_id)
+void KeeperDispatcher::unregisterUserResponseCallBackWithoutLock(int64_t session_id, CallbackOwnerId owner_id)
 {
-    LOG_DEBUG(log, "Unregister user response callback {}", toHexString(session_id));
-    auto it = user_response_callbacks.find(session_id);
-    if (it != user_response_callbacks.end())
-        user_response_callbacks.erase(it);
+    LOG_DEBUG(log, "Unregister user response callback {} for connection {}", toHexString(session_id), owner_id);
+    ResponseCallbackTable<int64_t, ZooKeeperResponseCallback>::eraseIfOwner(user_response_callbacks, session_id, owner_id);
 }
 
 void KeeperDispatcher::registerForwarderResponseCallBack(ForwardClientId client_id, ForwardResponseCallback callback)
