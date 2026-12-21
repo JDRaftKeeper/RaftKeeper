@@ -106,6 +106,10 @@
             <!-- Create snapshot in this log size, default is 3_000_000. -->
             <!-- <snapshot_distance>3000000</snapshot_distance> -->
 
+            <!-- Max time in millisecond to wait for the commit queue to drain before
+                 skipping a snapshot, default is 60000. -->
+            <!-- <snapshot_wait_timeout_ms>60000</snapshot_wait_timeout_ms> -->
+
             <!-- How many snapshot to keep, default is 5. -->
             <!-- <max_stored_snapshots>5</max_stored_snapshots> -->
 

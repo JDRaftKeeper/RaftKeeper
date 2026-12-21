@@ -305,6 +305,7 @@ def test_cmd_conf(started_cluster):
 
         assert result["reserved_log_items"] == "2147483647"
         assert result["snapshot_distance"] == "3000000"
+        assert result["snapshot_wait_timeout_ms"] == "60000"
         assert result["max_stored_snapshots"] == "3"
         assert result["async_snapshot"] == "1"
 
