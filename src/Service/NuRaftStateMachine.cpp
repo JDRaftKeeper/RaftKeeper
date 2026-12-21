@@ -67,6 +67,7 @@ NuRaftStateMachine::NuRaftStateMachine(
     /// whose log range has already been compacted away.
     committed_log_manager = cs_new<LastCommittedIndexManager>(log_dir);
     uint64_t previous_last_commit_id = committed_log_manager->get();
+    bool skip_log_replay = false;
 
     if (snapshots_count > 0)
     {
@@ -103,7 +104,17 @@ NuRaftStateMachine::NuRaftStateMachine(
                                 last_committed_idx + 1,
                                 log_start);
                             store.reset();
+                            /// The snapshot is too old to bridge to the retained log range. Starting
+                            /// with empty state is the only safe local option; replaying retained logs
+                            /// onto an empty store would apply changes without the sessions and earlier
+                            /// log entries they depend on. Skip replay and let Raft recover from peers.
                             last_committed_idx = 0;
+                            skip_log_replay = true;
+                            LOG_WARNING(
+                                log,
+                                "Skipping log replay (previous last commit idx {}, log store start {}), proceeding with empty state.",
+                                previous_last_commit_id,
+                                log_start);
                             break;
                         }
                     }
@@ -137,7 +148,11 @@ NuRaftStateMachine::NuRaftStateMachine(
     }
 
     /// Last committed idx of the previous startup, we should apply log to here.
-    if (previous_last_commit_id == 0)
+    if (skip_log_replay)
+    {
+        LOG_WARNING(log, "Skipping log replay after snapshot fallback gap abort.");
+    }
+    else if (previous_last_commit_id == 0)
     {
         LOG_INFO(log, "No previous last commit idx found, skip replaying logs.");
     }

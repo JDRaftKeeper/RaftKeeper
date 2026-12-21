@@ -1,8 +1,11 @@
+#include <fstream>
+
 #include <Poco/File.h>
 
 #include <gtest/gtest.h>
 #include <libnuraft/nuraft.hxx>
 
+#include <Service/Crc32.h>
 #include <Service/KeeperUtils.h>
 #include <Service/LogEntry.h>
 #include <Service/NuRaftFileLogStore.h>
@@ -475,6 +478,106 @@ TEST(RaftLogZstd, appendAndReadZstdEntries)
     }
 
     ASSERT_NO_THROW(log_store->close());
+    cleanDirectory(log_dir);
+}
+
+TEST(RaftLog, legacyV1OpenSegmentRollsToV2)
+{
+    String log_dir(LOG_DIR + "/v1_upgrade");
+    cleanDirectory(log_dir);
+    Poco::File(log_dir).createDirectories();
+
+    const String create_time = "20260101000000";
+    const String file_name = "log_1_open_" + create_time;
+    const String file_path = log_dir + "/" + file_name;
+    const String key_prefix = "/ck/table/legacy_";
+
+    {
+        std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        uint8_t file_header[9] = {0, 'R', 'a', 'f', 't', 'L', 'o', 'g', static_cast<uint8_t>(LogVersion::V1)};
+        out.write(reinterpret_cast<const char *>(file_header), sizeof(file_header));
+        for (UInt64 index = 1; index <= 3; ++index)
+        {
+            auto entry = createLogEntry(1, key_prefix + std::to_string(index), "legacy_" + std::to_string(index));
+            auto body = LogEntryBody::serialize(entry);
+            LogEntryHeader header;
+            header.term = 1;
+            header.index = index;
+            header.data_length = static_cast<UInt32>(body->size());
+            header.data_crc = getCRC32(reinterpret_cast<const char *>(body->data_begin()), body->size());
+            out.write(reinterpret_cast<const char *>(&header), sizeof(header));
+            out.write(reinterpret_cast<const char *>(body->data_begin()), body->size());
+        }
+        ASSERT_TRUE(out.good());
+    }
+
+    /// A direct append to the legacy V1 open segment must stay untagged.
+    {
+        NuRaftLogSegment legacy_seg(log_dir, 1, file_name, create_time);
+        legacy_seg.load();
+        ASSERT_EQ(legacy_seg.getVersion(), LogVersion::V1);
+        std::atomic<UInt64> last_index{legacy_seg.lastIndex()};
+        ASSERT_EQ(last_index.load(), 3);
+        auto entry = createLogEntry(1, key_prefix + "4", "legacy_4");
+        ASSERT_EQ(legacy_seg.appendEntry(entry, last_index), 4);
+        ASSERT_EQ(last_index.load(), 4);
+        auto appended = legacy_seg.getEntry(4);
+        ASSERT_NE(appended, nullptr);
+        auto request = getZookeeperCreateRequest(appended);
+        ASSERT_EQ(request->path, key_prefix + "4");
+        ASSERT_EQ(request->data, "legacy_4");
+        legacy_seg.close(false);
+    }
+
+    /// Reopening with the current writer must close the V1 segment and start a new V2 segment.
+    {
+        auto store = LogSegmentStore::getInstance(log_dir, true, LogSegmentStore::MAX_LOG_SEGMENT_FILE_SIZE, LogEntryCodec::ZSTD);
+        ASSERT_NO_THROW(store->init());
+        ASSERT_EQ(store->getVersion(1), LogVersion::V1);
+        ASSERT_EQ(store->lastLogIndex(), 4);
+
+        String new_key = "/ck/table/v2_5";
+        String new_data(256, 'N');
+        ASSERT_EQ(appendEntry(store, 2, new_key, new_data), 5);
+        ASSERT_EQ(store->getVersion(5), LogVersion::V2);
+
+        for (UInt64 index = 1; index <= 4; ++index)
+        {
+            auto stored = store->getEntry(index);
+            ASSERT_NE(stored, nullptr) << "entry " << index;
+            auto request = getZookeeperCreateRequest(stored);
+            ASSERT_EQ(request->path, key_prefix + std::to_string(index));
+            ASSERT_EQ(request->data, "legacy_" + std::to_string(index));
+        }
+        auto stored5 = store->getEntry(5);
+        ASSERT_NE(stored5, nullptr);
+        auto request5 = getZookeeperCreateRequest(stored5);
+        ASSERT_EQ(request5->path, new_key);
+        ASSERT_EQ(request5->data, new_data);
+        ASSERT_NO_THROW(store->close());
+    }
+
+    /// Reopen from disk and verify mixed V1/V2 segments read back.
+    {
+        auto store = LogSegmentStore::getInstance(log_dir, true, LogSegmentStore::MAX_LOG_SEGMENT_FILE_SIZE, LogEntryCodec::ZSTD);
+        ASSERT_NO_THROW(store->init());
+        ASSERT_EQ(store->getVersion(1), LogVersion::V1);
+        ASSERT_EQ(store->getVersion(5), LogVersion::V2);
+        for (UInt64 index = 1; index <= 4; ++index)
+        {
+            auto stored = store->getEntry(index);
+            ASSERT_NE(stored, nullptr) << "entry " << index;
+            auto request = getZookeeperCreateRequest(stored);
+            ASSERT_EQ(request->path, key_prefix + std::to_string(index));
+        }
+        auto stored5 = store->getEntry(5);
+        ASSERT_NE(stored5, nullptr);
+        auto request5 = getZookeeperCreateRequest(stored5);
+        ASSERT_EQ(request5->data, String(256, 'N'));
+        ASSERT_NO_THROW(store->close());
+    }
+
     cleanDirectory(log_dir);
 }
 

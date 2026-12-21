@@ -386,7 +386,7 @@ UInt64 NuRaftLogSegment::appendEntry(const ptr<log_entry> & entry, std::atomic<U
     struct iovec vec[2];
 
     ptr<buffer> entry_buf;
-    ptr<buffer> on_disk_buf; /// [codec:1][body], written verbatim to file
+    ptr<buffer> on_disk_buf; /// [codec:1][body] for V2+, raw body for older versions
     char * data_in_buf;
     {
         if (!is_open || seg_fd  == -1)
@@ -399,34 +399,44 @@ UInt64 NuRaftLogSegment::appendEntry(const ptr<log_entry> & entry, std::atomic<U
         if (raw_body == nullptr || raw_body_size == 0)
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Append log but it is empty");
 
-        LogEntryCodec used_codec = LogEntryCodec::RAW;
-        ptr<buffer> compressed;
-        if (write_codec == LogEntryCodec::ZSTD)
+        if (version >= LogVersion::V2)
         {
-            compressed = ZstdLogCodec::compress(raw_body, raw_body_size);
-            /// Fall back to raw if compression grew the payload (unusual but possible for tiny entries).
-            if (compressed && compressed->size() < raw_body_size)
-                used_codec = LogEntryCodec::ZSTD;
-            else
-                compressed = nullptr;
-        }
+            LogEntryCodec used_codec = LogEntryCodec::RAW;
+            ptr<buffer> compressed;
+            if (write_codec == LogEntryCodec::ZSTD)
+            {
+                compressed = ZstdLogCodec::compress(raw_body, raw_body_size);
+                /// Fall back to raw if compression grew the payload (unusual but possible for tiny entries).
+                if (compressed && compressed->size() < raw_body_size)
+                    used_codec = LogEntryCodec::ZSTD;
+                else
+                    compressed = nullptr;
+            }
 
-        if (used_codec == LogEntryCodec::ZSTD)
-        {
-            on_disk_buf = buffer::alloc(1 + compressed->size());
-            *on_disk_buf->data_begin() = static_cast<uint8_t>(used_codec);
-            memcpy(on_disk_buf->data_begin() + 1, compressed->data_begin(), compressed->size());
+            if (used_codec == LogEntryCodec::ZSTD)
+            {
+                on_disk_buf = buffer::alloc(1 + compressed->size());
+                *on_disk_buf->data_begin() = static_cast<uint8_t>(used_codec);
+                memcpy(on_disk_buf->data_begin() + 1, compressed->data_begin(), compressed->size());
+            }
+            else
+            {
+                on_disk_buf = buffer::alloc(1 + raw_body_size);
+                *on_disk_buf->data_begin() = static_cast<uint8_t>(LogEntryCodec::RAW);
+                memcpy(on_disk_buf->data_begin() + 1, raw_body, raw_body_size);
+            }
+
+            data_in_buf = reinterpret_cast<char *>(on_disk_buf->data_begin());
+            header.data_length = on_disk_buf->size();
         }
         else
         {
-            on_disk_buf = buffer::alloc(1 + raw_body_size);
-            *on_disk_buf->data_begin() = static_cast<uint8_t>(LogEntryCodec::RAW);
-            memcpy(on_disk_buf->data_begin() + 1, raw_body, raw_body_size);
+            /// V0/V1 payloads have no codec byte and are never compressed; loadEntry() reads them raw.
+            data_in_buf = raw_body;
+            header.data_length = raw_body_size;
         }
 
-        data_in_buf = reinterpret_cast<char *>(on_disk_buf->data_begin());
         header.term = entry->get_term();
-        header.data_length = on_disk_buf->size();
         header.data_crc = RK::getCRC32(data_in_buf, header.data_length);
 
         vec[0].iov_base = &header;

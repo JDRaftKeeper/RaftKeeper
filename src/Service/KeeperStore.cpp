@@ -2144,6 +2144,8 @@ uint64_t KeeperStore::getTotalEphemeralNodesCount() const
 void KeeperStore::reset()
 {
     data_tree.clear();
+    /// Restore the initial tree invariant: "/" always exists, matching the constructor.
+    data_tree.emplace("/", std::make_shared<KeeperNode>());
     zxid = 0;
 
     acl_map.reset();
