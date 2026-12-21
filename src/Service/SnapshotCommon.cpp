@@ -192,8 +192,6 @@ ptr<KeeperNodeWithPath>parseKeeperNode(const String & buf, SnapshotVersion versi
     Coordination::read(node->is_sequential, in);
     Coordination::read(node->stat, in);
 
-    node->children.reserve(node->stat.numChildren);
-
     return node_with_path;
 }
 
@@ -577,6 +575,8 @@ IntMap parseBatchIntMapV2(KeeperStore & store, std::optional<UInt32> & object_co
             throw Exception(
                 ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot is corrupted, can't parse the {}th element of int_map in batch", i + 1);
         }
+        if (key == "OBJECTCOUNT" && (value < 0 || value > static_cast<int64_t>(std::numeric_limits<UInt32>::max())))
+            throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot metadata contains invalid OBJECTCOUNT {}", value);
         int_map[key] = value;
     }
     if (int_map.contains("ZXID"))
@@ -589,7 +589,7 @@ IntMap parseBatchIntMapV2(KeeperStore & store, std::optional<UInt32> & object_co
     }
     if (int_map.contains("OBJECTCOUNT"))
     {
-        object_count = int_map["OBJECTCOUNT"];
+        object_count = static_cast<UInt32>(int_map["OBJECTCOUNT"]);
     }
     return int_map;
 }

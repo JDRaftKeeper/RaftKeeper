@@ -222,6 +222,9 @@ uint32_t KeeperSnapshotStore::serializeNodeAsync(
 void KeeperSnapshotStore::appendNodeToBatchV2(
     ptr<SnapshotBatchBody> batch, const String & path, std::shared_ptr<KeeperNode> node, SnapshotVersion version)
 {
+    if (!isValidSnapshotNodePath(path))
+        throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Invalid node path {} while serializing snapshot", path);
+
     WriteBufferFromNuraftBuffer buf;
 
     Coordination::write(path, buf);
@@ -470,6 +473,8 @@ void KeeperSnapshotStore::parseObject(KeeperStore & store, String obj_path, Buck
             ReadBufferFromMemory format_buffer(format_bytes, format_size);
             object_format = readSnapshotFormat(format_buffer);
             version_from_obj = object_format.version;
+            if (version_from_obj >= SnapshotVersion::V4)
+                loaded_v4_format.store(true);
             read_size += format_size;
             LOG_DEBUG(log, "Got snapshot file header with version {}", toString(version_from_obj));
         }
@@ -597,6 +602,7 @@ void KeeperSnapshotStore::loadLatestSnapshot(KeeperStore & store, bool require_c
     loaded_objects_count.reset();
     loaded_zxid = false;
     loaded_session_id = false;
+    loaded_v4_format = false;
 
     // The object IDs are consecutive starting from 1,
     // so the first number must be 1, and the last number must be the total count.
@@ -637,7 +643,8 @@ void KeeperSnapshotStore::loadLatestSnapshot(KeeperStore & store, bool require_c
     thread_pool.wait();
     LOG_INFO(log, "Parsing snapshot objects costs {}ms", watch.elapsedMilliseconds());
 
-    if (require_complete_state && !loaded_objects_count)
+    /// OBJECTCOUNT was introduced in v2.2.0 alongside V4 snapshots; legacy snapshots omit it.
+    if (require_complete_state && loaded_v4_format && !loaded_objects_count)
         throw Exception(ErrorCodes::SNAPSHOT_OBJECT_INCOMPLETE, "Snapshot metadata does not contain OBJECTCOUNT");
 
     if (loaded_objects_count && *loaded_objects_count != objects_path.size())

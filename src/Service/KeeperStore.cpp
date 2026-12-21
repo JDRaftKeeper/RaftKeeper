@@ -3,6 +3,7 @@
 #include <Service/memcopy.h>
 #include <Service/KeeperStore.h>
 #include <Service/KeeperUtils.h>
+#include <Service/SnapshotCommon.h>
 #include <ZooKeeper/IKeeper.h>
 
 namespace RK
@@ -271,6 +272,12 @@ struct StoreRequestCreate final : public StoreRequest
         Undo undo;
         Coordination::ZooKeeperCreateResponse & response = dynamic_cast<Coordination::ZooKeeperCreateResponse &>(*response_ptr);
         Coordination::ZooKeeperCreateRequest & request = dynamic_cast<Coordination::ZooKeeperCreateRequest &>(*zk_request);
+
+        if (!isValidSnapshotNodePath(request.path))
+        {
+            response.error = Coordination::Error::ZBADARGUMENTS;
+            return {response_ptr, undo};
+        }
 
         auto parent = store.getNode(getParentPath(request.path));
         if (parent == nullptr)
@@ -911,6 +918,12 @@ struct StoreRequestSet final : public StoreRequest
         auto & response_typed = dynamic_cast<Coordination::ZooKeeperSetResponse &>(*response);
         auto & request_typed = dynamic_cast<Coordination::ZooKeeperSetRequest &>(*zk_request);
         Undo undo;
+
+        if (!isValidSnapshotNodePath(request_typed.path))
+        {
+            response_typed.error = Coordination::Error::ZBADARGUMENTS;
+            return {response, undo};
+        }
 
         auto node = store.getNode(request_typed.path);
         if (node == nullptr)

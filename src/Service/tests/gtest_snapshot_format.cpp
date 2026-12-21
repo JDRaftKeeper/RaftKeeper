@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 
 #include <Common/IO/ReadBufferFromMemory.h>
 #include <gtest/gtest.h>
@@ -412,6 +413,131 @@ TEST_F(SnapshotFormatTest, RejectsOversizedBatchBeforeAllocation)
         KeeperStore restored(500);
         expectErrorCode([&] { writer.loadLatestSnapshot(restored); }, ErrorCodes::CORRUPTED_SNAPSHOT);
     }
+}
+
+TEST_F(SnapshotFormatTest, LegacyV2WithoutObjectCountLoadsStrictly)
+{
+    const String case_dir = dir + "/legacy_v2";
+    auto paths = writeSource(case_dir + "/source", SnapshotFormat(SnapshotVersion::V2));
+    String metadata_path = paths.at(1);
+    IntMap counters{{"ZXID", store.getZxid()}, {"SESSIONID", store.getSessionIDCounter()}};
+    serializeMapV2(counters, 1, SnapshotFormat(SnapshotVersion::V2), metadata_path);
+
+    KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+    ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+    KeeperStore restored(500);
+    ASSERT_TRUE(manager.parseSnapshot(*manager.lastSnapshot(), restored));
+    checkRestored(restored, SnapshotVersion::V2);
+}
+
+TEST_F(SnapshotFormatTest, InvalidObjectCountRangeRejected)
+{
+    const SnapshotFormat format{SnapshotVersion::V4, SnapshotCodec::None};
+    for (int64_t invalid_count : {int64_t{-1}, static_cast<int64_t>(std::numeric_limits<UInt32>::max()) + 1})
+    {
+        SCOPED_TRACE(invalid_count);
+        const String case_dir = dir + "/invalid_object_count_" + std::to_string(invalid_count);
+        auto paths = writeSource(case_dir + "/source", format);
+        IntMap counters{
+            {"ZXID", store.getZxid()}, {"SESSIONID", store.getSessionIDCounter()}, {"OBJECTCOUNT", invalid_count}};
+        serializeSnapshotMetadata(
+            counters,
+            store.getSessionAndTimeOut(),
+            store.getSessionAndAuth(),
+            store.getACLMap().getMapping(),
+            1,
+            format,
+            paths.at(1));
+
+        KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+        ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+        KeeperStore restored(500);
+        expectErrorCode(
+            [&] { manager.parseSnapshot(*manager.lastSnapshot(), restored); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+    }
+
+    /// A valid OBJECTCOUNT matching the object files still loads strictly.
+    const String valid_dir = dir + "/valid_object_count";
+    auto paths = writeSource(valid_dir + "/source", format);
+    IntMap counters{
+        {"ZXID", store.getZxid()}, {"SESSIONID", store.getSessionIDCounter()}, {"OBJECTCOUNT", static_cast<Int64>(paths.size())}};
+    serializeSnapshotMetadata(
+        counters,
+        store.getSessionAndTimeOut(),
+        store.getSessionAndAuth(),
+        store.getACLMap().getMapping(),
+        1,
+        format,
+        paths.at(1));
+    KeeperSnapshotManager manager(valid_dir + "/source", 3, 100);
+    ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+    KeeperStore restored(500);
+    ASSERT_TRUE(manager.parseSnapshot(*manager.lastSnapshot(), restored));
+    checkRestored(restored, SnapshotVersion::V4);
+}
+
+TEST_F(SnapshotFormatTest, RootNodeRestoredFromSnapshot)
+{
+    auto root = store.getNode("/");
+    ASSERT_NE(root, nullptr);
+    root->data = "root data";
+    root->acl_id = 424242;
+    root->stat.czxid = 11;
+    root->stat.mzxid = 22;
+    root->stat.ctime = 33;
+    root->stat.mtime = 44;
+    root->stat.version = 5;
+    root->stat.cversion = 6;
+    root->stat.pzxid = 77;
+    root->stat.dataLength = static_cast<int32_t>(root->data.size());
+
+    const String case_dir = dir + "/root";
+    snapshot meta(77, 7, config, store.getNodesCount());
+    KeeperSnapshotStore writer(case_dir + "/source", meta, 2, 1, {SnapshotVersion::V4, SnapshotCodec::None});
+    writer.init("20260915010101");
+    ASSERT_EQ(writer.createObjects(store, store.getZxid(), store.getSessionIDCounter()), 4);
+
+    auto check_root = [&](KeeperStore & restored)
+    {
+        auto restored_root = restored.getNode("/");
+        ASSERT_NE(restored_root, nullptr);
+        EXPECT_EQ(restored_root->data, root->data);
+        EXPECT_EQ(restored_root->acl_id, root->acl_id);
+        EXPECT_EQ(restored_root->stat.czxid, root->stat.czxid);
+        EXPECT_EQ(restored_root->stat.mzxid, root->stat.mzxid);
+        EXPECT_EQ(restored_root->stat.ctime, root->stat.ctime);
+        EXPECT_EQ(restored_root->stat.mtime, root->stat.mtime);
+        EXPECT_EQ(restored_root->stat.version, root->stat.version);
+        EXPECT_EQ(restored_root->stat.cversion, root->stat.cversion);
+        EXPECT_EQ(restored_root->stat.pzxid, root->stat.pzxid);
+        EXPECT_EQ(restored_root->stat.dataLength, root->stat.dataLength);
+        EXPECT_EQ(restored_root->children, root->children);
+    };
+
+    KeeperStore non_strict(500);
+    writer.loadLatestSnapshot(non_strict);
+    check_root(non_strict);
+
+    KeeperStore strict(500);
+    writer.loadLatestSnapshot(strict, /*require_complete_state=*/true);
+    check_root(strict);
+
+    KeeperStore manager_restored(500);
+    KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+    ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+    ASSERT_TRUE(manager.parseSnapshot(*manager.lastSnapshot(), manager_restored));
+    check_root(manager_restored);
+}
+
+TEST_F(SnapshotFormatTest, AsyncWriterRejectsInvalidNodePaths)
+{
+    store.addNode("//bad", std::make_shared<KeeperNode>());
+    auto meta = cs_new<snapshot>(1, 1, config, store.getNodesCount());
+    async_result<bool>::handler_type done = [](bool, ptr<std::exception> &) {};
+    SnapTask task(meta, store, done);
+    KeeperSnapshotStore writer(dir, *meta, 100, 1, {SnapshotVersion::V4, SnapshotCodec::None});
+    writer.init();
+    expectErrorCode([&] { writer.createObjectsAsync(task); }, ErrorCodes::CORRUPTED_SNAPSHOT);
 }
 
 TEST_F(SnapshotFormatTest, RejectsInvalidNodePaths)
