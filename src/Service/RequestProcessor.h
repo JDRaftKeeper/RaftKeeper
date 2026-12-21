@@ -37,6 +37,8 @@ public:
 
     size_t commitQueueSize() const { return committed_queue.size(); }
 
+    bool isShutdown() const { return shutdown_called.load(std::memory_order_relaxed); }
+
 private:
     void run();
     /// Exist system for fatal error.

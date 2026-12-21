@@ -21,6 +21,7 @@ namespace ErrorCodes
     extern const int STALE_LOG;
     extern const int GAP_BETWEEN_SNAPSHOT_AND_LOG;
     extern const int LOGICAL_ERROR;
+    extern const int TIMEOUT_EXCEEDED;
 }
 
 struct ReplayLogBatch
@@ -179,34 +180,185 @@ void NuRaftStateMachine::snapThread()
     LOG_INFO(log, "Starting background creating snapshot thread.");
     setThreadName("snapThread");
 
-    while (!shutdown_called)
+    while (true)
     {
-        if (snap_task_ready)
+        std::shared_ptr<SnapTask> current_task;
+        ptr<snapshot> pending_meta;
+        async_result<bool>::handler_type pending_handler;
+        std::chrono::steady_clock::time_point pending_start;
+        bool has_pending = false;
+
         {
-            auto current_task = std::move(snap_task);
-            snap_task_ready = false;
+            std::unique_lock lock(snapshot_task_mutex);
+            snapshot_task_cv.wait(
+                lock,
+                [this]
+                {
+                    return shutdown_called.load(std::memory_order_relaxed) || snap_task_ready || pending_snapshot;
+                });
+            if (shutdown_called.load(std::memory_order_relaxed))
+                break;
+
+            if (snap_task_ready)
+            {
+                current_task = std::move(snap_task);
+                snap_task.reset();
+                snap_task_ready = false;
+            }
+            else if (pending_snapshot)
+            {
+                pending_meta = pending_snapshot_meta;
+                pending_handler = pending_snapshot_handler;
+                pending_start = pending_snapshot_start;
+                has_pending = true;
+            }
+        }
+
+        if (has_pending)
+        {
+            const auto wait_timeout = std::chrono::milliseconds(raft_settings->snapshot_wait_timeout_ms);
+            bool processor_shutdown = false;
+            bool timed_out = false;
+            size_t wait_times = 0;
+
+            while (request_processor && request_processor->commitQueueSize() != 0)
+            {
+                if (shutdown_called.load(std::memory_order_relaxed))
+                    break;
+                if (request_processor->isShutdown())
+                {
+                    processor_shutdown = true;
+                    break;
+                }
+                if (std::chrono::steady_clock::now() - pending_start >= wait_timeout)
+                {
+                    timed_out = true;
+                    break;
+                }
+
+                std::unique_lock lock(snapshot_task_mutex);
+                snapshot_task_cv.wait_for(
+                    lock,
+                    std::chrono::milliseconds(1),
+                    [this]
+                    {
+                        return shutdown_called.load(std::memory_order_relaxed);
+                    });
+                if (++wait_times % 1000 == 0)
+                    LOG_WARNING(log, "Wait commit queue to empty, size {}", request_processor->commitQueueSize());
+            }
+
+            if (shutdown_called.load(std::memory_order_relaxed))
+            {
+                {
+                    std::lock_guard lock(snapshot_task_mutex);
+                    pending_snapshot = false;
+                    pending_snapshot_meta.reset();
+                    pending_snapshot_handler = nullptr;
+                }
+                in_snapshot = false;
+                LOG_INFO(log, "State machine is shutting down, drop pending snapshot task");
+                break;
+            }
+
+            if (processor_shutdown || timed_out)
+            {
+                const size_t queue_size = request_processor ? request_processor->commitQueueSize() : 0;
+                if (processor_shutdown)
+                {
+                    LOG_WARNING(
+                        log,
+                        "RequestProcessor is shutting down with {} requests in commit queue, skip this snapshot",
+                        queue_size);
+                }
+                else
+                {
+                    LOG_WARNING(
+                        log,
+                        "Commit queue still has {} requests after waiting {} ms, skip this snapshot",
+                        queue_size,
+                        raft_settings->snapshot_wait_timeout_ms);
+                }
+
+                /// Avoid retrying on every commit when automatic snapshot scheduling is active.
+                skip_snapshot_until.store(
+                    static_cast<int64_t>(getCurrentTimeMicroseconds()) + static_cast<int64_t>(snapshot_creating_interval),
+                    std::memory_order_relaxed);
+
+                {
+                    std::lock_guard lock(snapshot_task_mutex);
+                    pending_snapshot = false;
+                    pending_snapshot_meta.reset();
+                    pending_snapshot_handler = nullptr;
+                }
+
+                ptr<std::exception> except = std::make_shared<Exception>(
+                    processor_shutdown
+                        ? "Snapshot creation skipped: request processor is shutting down with non-empty commit queue"
+                        : "Snapshot creation skipped: commit queue not drained",
+                    ErrorCodes::TIMEOUT_EXCEEDED);
+                bool ret = false;
+                in_snapshot = false;
+                if (!shutdown_called.load(std::memory_order_relaxed))
+                    pending_handler(ret, except);
+                continue;
+            }
 
             LOG_INFO(
                 log,
-                "Create snapshot last_log_term {}, last_log_idx {}",
-                current_task->s->get_last_log_term(),
-                current_task->s->get_last_log_idx());
+                "Pending snapshot commit queue drained, create snapshot last_log_term {}, last_log_idx {}",
+                pending_meta->get_last_log_term(),
+                pending_meta->get_last_log_idx());
 
-            create_snapshot_async(*current_task);
+            /// The commit queue drained: copy the store state now and run the snapshot on this thread.
+            auto new_task = std::make_shared<SnapTask>(pending_meta, store, pending_handler);
+            {
+                std::lock_guard lock(snapshot_task_mutex);
+                pending_snapshot = false;
+                pending_snapshot_meta.reset();
+                pending_snapshot_handler = nullptr;
+            }
+
+            if (shutdown_called.load(std::memory_order_relaxed))
+            {
+                in_snapshot = false;
+                LOG_INFO(log, "State machine is shutting down, drop prepared snapshot task");
+                break;
+            }
+
+            snap_start_time = getCurrentTimeMilliseconds();
+            current_task = std::move(new_task);
+        }
+
+        if (!current_task)
+            continue;
+
+        LOG_INFO(
+            log,
+            "Create snapshot last_log_term {}, last_log_idx {}",
+            current_task->s->get_last_log_term(),
+            current_task->s->get_last_log_idx());
+
+        create_snapshot_async(*current_task);
+
+        const auto time_cost = getCurrentTimeMilliseconds() - snap_start_time;
+        Metrics::getMetrics().snap_count->add(1);
+        Metrics::getMetrics().snap_time_ms->add(time_cost);
+        last_snapshot_time = getCurrentTimeMicroseconds();
+        in_snapshot = false;
+
+        if (!shutdown_called.load(std::memory_order_relaxed))
+        {
             ptr<std::exception> except(nullptr);
             bool ret = true;
-
             current_task->when_done(ret, except);
-
-            Metrics::getMetrics().snap_count->add(1);
-            Metrics::getMetrics().snap_time_ms->add(getCurrentTimeMilliseconds() - snap_start_time);
-
-            last_snapshot_time = getCurrentTimeMicroseconds();
-            in_snapshot = false;
-
-            LOG_INFO(log, "Snapshot created time cost {} ms", getCurrentTimeMilliseconds() - snap_start_time);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        else
+        {
+            LOG_INFO(log, "State machine is shutting down, skip snapshot completion callback");
+        }
+
+        LOG_INFO(log, "Snapshot created time cost {} ms", time_cost);
     }
 }
 
@@ -250,9 +402,22 @@ void NuRaftStateMachine::shutdown()
     shutdown_called = true;
     LOG_INFO(log, "Shutting down state machine");
 
+    {
+        std::lock_guard lock(snapshot_task_mutex);
+        snap_task_ready = false;
+        snap_task.reset();
+        pending_snapshot = false;
+        pending_snapshot_meta.reset();
+        pending_snapshot_handler = nullptr;
+    }
+    in_snapshot = false;
+    snapshot_task_cv.notify_all();
+
+    if (bg_snap_thread.joinable())
+        bg_snap_thread.join();
+
     store.finalize();
     committed_log_manager->shutDown();
-    bg_snap_thread.join();
     LOG_INFO(log, "State machine shut down done!");
 }
 
@@ -271,32 +436,115 @@ void NuRaftStateMachine::create_snapshot(snapshot & s, async_result<bool>::handl
 {
     if (request_processor && request_processor->commitQueueSize() != 0)
     {
-        const auto wait_start = std::chrono::steady_clock::now();
-        const auto wait_timeout = std::chrono::milliseconds(raft_settings->snapshot_wait_timeout_ms);
-        size_t wait_times = 0;
-        while (request_processor->commitQueueSize() != 0 && std::chrono::steady_clock::now() - wait_start < wait_timeout)
+        if (!raft_settings->async_snapshot)
         {
-            /// wait commit queue empty
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (++wait_times % 1000 == 0)
-                LOG_WARNING(log, "Wait commit queue to empty, size {}", request_processor->commitQueueSize());
-        }
+            const auto wait_start = std::chrono::steady_clock::now();
+            const auto wait_timeout = std::chrono::milliseconds(raft_settings->snapshot_wait_timeout_ms);
+            bool processor_shutdown = false;
+            size_t wait_times = 0;
 
-        if (request_processor->commitQueueSize() != 0)
+            while (request_processor->commitQueueSize() != 0 && std::chrono::steady_clock::now() - wait_start < wait_timeout)
+            {
+                if (shutdown_called.load(std::memory_order_relaxed))
+                    break;
+                if (request_processor->isShutdown())
+                {
+                    processor_shutdown = true;
+                    break;
+                }
+
+                /// wait commit queue empty
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (++wait_times % 1000 == 0)
+                    LOG_WARNING(log, "Wait commit queue to empty, size {}", request_processor->commitQueueSize());
+            }
+
+            if (request_processor->commitQueueSize() != 0)
+            {
+                if (shutdown_called.load(std::memory_order_relaxed))
+                {
+                    LOG_INFO(log, "State machine is shutting down, skip synchronous snapshot");
+                    return;
+                }
+
+                const size_t queue_size = request_processor->commitQueueSize();
+                if (processor_shutdown)
+                {
+                    LOG_WARNING(
+                        log,
+                        "RequestProcessor is shutting down with {} requests in commit queue, skip this snapshot",
+                        queue_size);
+                }
+                else
+                {
+                    LOG_WARNING(
+                        log,
+                        "Commit queue still has {} requests after waiting {} ms, skip this snapshot",
+                        queue_size,
+                        raft_settings->snapshot_wait_timeout_ms);
+                }
+
+                /// Avoid retrying on every commit when automatic snapshot scheduling is active.
+                skip_snapshot_until.store(
+                    static_cast<int64_t>(getCurrentTimeMicroseconds()) + static_cast<int64_t>(snapshot_creating_interval),
+                    std::memory_order_relaxed);
+                ptr<std::exception> except = std::make_shared<Exception>(
+                    processor_shutdown
+                        ? "Snapshot creation skipped: request processor is shutting down with non-empty commit queue"
+                        : "Snapshot creation skipped: commit queue not drained",
+                    ErrorCodes::TIMEOUT_EXCEEDED);
+                bool ret = false;
+                when_done(ret, except);
+                return;
+            }
+        }
+        else
         {
-            LOG_WARNING(
+            if (shutdown_called.load(std::memory_order_relaxed))
+            {
+                LOG_INFO(log, "State machine is shutting down, skip asynchronous snapshot");
+                return;
+            }
+
+            if (request_processor->isShutdown())
+            {
+                const size_t queue_size = request_processor->commitQueueSize();
+                LOG_WARNING(
+                    log,
+                    "RequestProcessor is shutting down with {} requests in commit queue, skip this snapshot",
+                    queue_size);
+                /// Avoid retrying on every commit when automatic snapshot scheduling is active.
+                skip_snapshot_until.store(
+                    static_cast<int64_t>(getCurrentTimeMicroseconds()) + static_cast<int64_t>(snapshot_creating_interval),
+                    std::memory_order_relaxed);
+                ptr<std::exception> except = std::make_shared<Exception>(
+                    "Snapshot creation skipped: request processor is shutting down with non-empty commit queue",
+                    ErrorCodes::TIMEOUT_EXCEEDED);
+                bool ret = false;
+                when_done(ret, except);
+                return;
+            }
+
+            /// Need make a copy of s
+            ptr<buffer> snp_buf = s.serialize();
+            auto snap_copy = snapshot::deserialize(*snp_buf);
+
+            in_snapshot = true;
+            {
+                std::lock_guard lock(snapshot_task_mutex);
+                pending_snapshot = true;
+                pending_snapshot_meta = snap_copy;
+                pending_snapshot_handler = when_done;
+                pending_snapshot_start = std::chrono::steady_clock::now();
+            }
+            snapshot_task_cv.notify_all();
+
+            LOG_INFO(
                 log,
-                "Commit queue still has {} requests after waiting {} ms, skip this snapshot",
-                request_processor->commitQueueSize(),
-                raft_settings->snapshot_wait_timeout_ms);
-            /// Avoid retrying on every commit when automatic snapshot scheduling is active.
-            skip_snapshot_until.store(
-                static_cast<int64_t>(getCurrentTimeMicroseconds()) + static_cast<int64_t>(snapshot_creating_interval),
-                std::memory_order_relaxed);
-            ptr<std::exception> except
-                = std::make_shared<Exception>("Snapshot creation skipped: commit queue not drained", ErrorCodes::LOGICAL_ERROR);
-            bool ret = false;
-            when_done(ret, except);
+                "Scheduling pending asynchronous snapshot last_log_term {}, last_log_idx {}, commit queue size {}",
+                s.get_last_log_term(),
+                s.get_last_log_idx(),
+                request_processor->commitQueueSize());
             return;
         }
     }
@@ -326,8 +574,13 @@ void NuRaftStateMachine::create_snapshot(snapshot & s, async_result<bool>::handl
         /// Need make a copy of s
         ptr<buffer> snp_buf = s.serialize();
         auto snap_copy = snapshot::deserialize(*snp_buf);
-        snap_task = std::make_shared<SnapTask>(snap_copy, store, when_done);
-        snap_task_ready = true;
+        auto task = std::make_shared<SnapTask>(snap_copy, store, when_done);
+        {
+            std::lock_guard lock(snapshot_task_mutex);
+            snap_task = std::move(task);
+            snap_task_ready = true;
+        }
+        snapshot_task_cv.notify_all();
 
         LOG_INFO(log, "Scheduling asynchronous creating snapshot task, time cost {} ms", getCurrentTimeMilliseconds() - snap_start_time);
     }

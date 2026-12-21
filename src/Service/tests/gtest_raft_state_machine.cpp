@@ -4,6 +4,7 @@
 #include <Service/RequestProcessor.h>
 #include <Service/KeeperCommon.h>
 #include <Service/tests/raft_test_common.h>
+#include <Common/Exception.h>
 #include <Common/IO/ReadBufferFromMemory.h>
 #include <Common/IO/WriteBufferFromString.h>
 #include <ZooKeeper/ZooKeeperIO.h>
@@ -16,6 +17,14 @@
 using namespace nuraft;
 using namespace RK;
 using namespace Coordination;
+
+namespace RK
+{
+namespace ErrorCodes
+{
+    extern const int TIMEOUT_EXCEEDED;
+}
+}
 
 TEST(RaftStateMachine, serializeAndParse)
 {
@@ -1662,6 +1671,7 @@ TEST(RaftStateMachine, CreateSnapshotTimesOutOnStuckCommitQueue)
     RaftSettingsPtr setting_ptr = RaftSettings::getDefault();
     ASSERT_EQ(setting_ptr->snapshot_wait_timeout_ms, 60000u);
     setting_ptr->snapshot_wait_timeout_ms = 50;
+    setting_ptr->async_snapshot = false;
 
     auto request_processor = std::make_shared<RequestProcessor>(queue);
     auto blocked_request = cs_new<ZooKeeperCreateRequest>();
@@ -1708,12 +1718,177 @@ TEST(RaftStateMachine, CreateSnapshotTimesOutOnStuckCommitQueue)
 
     EXPECT_TRUE(callback_called);
     EXPECT_FALSE(callback_result);
-    EXPECT_NE(callback_error, nullptr);
+    ASSERT_NE(callback_error, nullptr);
+    const auto * rk_error = dynamic_cast<const RK::Exception *>(callback_error.get());
+    ASSERT_NE(rk_error, nullptr);
+    EXPECT_EQ(rk_error->code(), ErrorCodes::TIMEOUT_EXCEEDED);
     EXPECT_LT(elapsed_ms, 5000);
     /// A timed-out attempt must not immediately retry on the next commit check.
     EXPECT_FALSE(machine.chk_create_snapshot());
 
     machine.shutdown();
+    cleanDirectory(snap_dir);
+    cleanDirectory(log_dir);
+}
+
+TEST(RaftStateMachine, CreateSnapshotAsyncTimesOutOnStuckCommitQueue)
+{
+    String snap_dir(SNAP_DIR + "/snapshot_wait_timeout_async");
+    String log_dir(LOG_DIR + "/snapshot_wait_timeout_async");
+    cleanDirectory(snap_dir);
+    cleanDirectory(log_dir);
+
+    KeeperResponsesQueue queue;
+    RaftSettingsPtr setting_ptr = RaftSettings::getDefault();
+    ASSERT_TRUE(setting_ptr->async_snapshot);
+    setting_ptr->snapshot_wait_timeout_ms = 50;
+
+    auto request_processor = std::make_shared<RequestProcessor>(queue);
+    auto blocked_request = cs_new<ZooKeeperCreateRequest>();
+    blocked_request->path = "/blocked";
+    blocked_request->xid = 1;
+    RequestForSession blocked{blocked_request, 1, static_cast<int64_t>(getCurrentTimeMilliseconds())};
+    for (size_t i = 0; i < 1000; ++i)
+        request_processor->commit(blocked);
+    ASSERT_EQ(request_processor->commitQueueSize(), 1000u);
+
+    std::mutex new_session_id_callback_mutex;
+    std::unordered_map<int64_t, ptr<std::condition_variable>> new_session_id_callback;
+    NuRaftStateMachine machine(
+        queue,
+        setting_ptr,
+        snap_dir,
+        log_dir,
+        10,
+        3,
+        new_session_id_callback_mutex,
+        new_session_id_callback,
+        nullptr,
+        "",
+        MAX_OBJECT_NODE_SIZE,
+        request_processor);
+
+    ptr<cluster_config> config = cs_new<cluster_config>(1, 0);
+    snapshot meta(1, 1, config);
+
+    std::mutex callback_mutex;
+    std::condition_variable callback_cv;
+    bool callback_called = false;
+    bool callback_result = true;
+    ptr<std::exception> callback_error;
+
+    async_result<bool>::handler_type handler = [&](bool result, ptr<std::exception> & err)
+    {
+        std::lock_guard lock(callback_mutex);
+        callback_called = true;
+        callback_result = result;
+        callback_error = err;
+        callback_cv.notify_all();
+    };
+
+    const auto start = std::chrono::steady_clock::now();
+    machine.create_snapshot(meta, handler);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+    /// Async path must not block on the stuck commit queue.
+    EXPECT_LT(elapsed_ms, 1000);
+
+    {
+        std::unique_lock lock(callback_mutex);
+        ASSERT_TRUE(callback_cv.wait_for(lock, std::chrono::seconds(5), [&callback_called] { return callback_called; }));
+    }
+
+    EXPECT_FALSE(callback_result);
+    ASSERT_NE(callback_error, nullptr);
+    const auto * rk_error = dynamic_cast<const RK::Exception *>(callback_error.get());
+    ASSERT_NE(rk_error, nullptr);
+    EXPECT_EQ(rk_error->code(), ErrorCodes::TIMEOUT_EXCEEDED);
+    EXPECT_FALSE(machine.isCreatingSnapshot());
+    EXPECT_FALSE(machine.chk_create_snapshot());
+
+    const auto shutdown_start = std::chrono::steady_clock::now();
+    machine.shutdown();
+    const auto shutdown_ms
+        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - shutdown_start).count();
+    EXPECT_LT(shutdown_ms, 2000);
+
+    cleanDirectory(snap_dir);
+    cleanDirectory(log_dir);
+}
+
+TEST(RaftStateMachine, CreateSnapshotFailsFastWhenRequestProcessorShutdown)
+{
+    String snap_dir(SNAP_DIR + "/snapshot_processor_shutdown");
+    String log_dir(LOG_DIR + "/snapshot_processor_shutdown");
+    cleanDirectory(snap_dir);
+    cleanDirectory(log_dir);
+
+    KeeperResponsesQueue queue;
+    RaftSettingsPtr setting_ptr = RaftSettings::getDefault();
+    ASSERT_EQ(setting_ptr->snapshot_wait_timeout_ms, 60000u);
+    setting_ptr->async_snapshot = false;
+
+    auto request_processor = std::make_shared<RequestProcessor>(queue);
+    auto blocked_request = cs_new<ZooKeeperCreateRequest>();
+    blocked_request->path = "/blocked";
+    blocked_request->xid = 1;
+    RequestForSession blocked{blocked_request, 1, static_cast<int64_t>(getCurrentTimeMilliseconds())};
+    for (size_t i = 0; i < 1000; ++i)
+        request_processor->commit(blocked);
+    ASSERT_EQ(request_processor->commitQueueSize(), 1000u);
+
+    /// Uninitialized RequestProcessor: shutdown must be safe and signal the pending snapshot to fail fast.
+    request_processor->shutdown();
+    ASSERT_TRUE(request_processor->isShutdown());
+
+    std::mutex new_session_id_callback_mutex;
+    std::unordered_map<int64_t, ptr<std::condition_variable>> new_session_id_callback;
+    NuRaftStateMachine machine(
+        queue,
+        setting_ptr,
+        snap_dir,
+        log_dir,
+        10,
+        3,
+        new_session_id_callback_mutex,
+        new_session_id_callback,
+        nullptr,
+        "",
+        MAX_OBJECT_NODE_SIZE,
+        request_processor);
+
+    ptr<cluster_config> config = cs_new<cluster_config>(1, 0);
+    snapshot meta(1, 1, config);
+    bool callback_called = false;
+    bool callback_result = true;
+    ptr<std::exception> callback_error;
+
+    async_result<bool>::handler_type handler = [&](bool result, ptr<std::exception> & err)
+    {
+        callback_called = true;
+        callback_result = result;
+        callback_error = err;
+    };
+
+    const auto start = std::chrono::steady_clock::now();
+    machine.create_snapshot(meta, handler);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+    EXPECT_TRUE(callback_called);
+    EXPECT_FALSE(callback_result);
+    ASSERT_NE(callback_error, nullptr);
+    const auto * rk_error = dynamic_cast<const RK::Exception *>(callback_error.get());
+    ASSERT_NE(rk_error, nullptr);
+    EXPECT_EQ(rk_error->code(), ErrorCodes::TIMEOUT_EXCEEDED);
+    EXPECT_LT(elapsed_ms, 2000);
+    EXPECT_FALSE(machine.chk_create_snapshot());
+
+    const auto shutdown_start = std::chrono::steady_clock::now();
+    machine.shutdown();
+    const auto shutdown_ms
+        = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - shutdown_start).count();
+    EXPECT_LT(shutdown_ms, 2000);
+
     cleanDirectory(snap_dir);
     cleanDirectory(log_dir);
 }

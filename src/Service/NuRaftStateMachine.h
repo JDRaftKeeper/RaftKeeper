@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <unordered_map>
 
@@ -323,12 +325,24 @@ private:
 
     /// whether a snapshot creating is in progress.
     std::atomic_bool in_snapshot = false;
-    std::atomic_bool snap_task_ready{false};
     std::atomic_uint64_t snap_start_time;
 
     ThreadFromGlobalPool bg_snap_thread;
 
+    /// Protects asynchronous snapshot handoff between create_snapshot() and snapThread().
+    std::mutex snapshot_task_mutex;
+    std::condition_variable snapshot_task_cv;
+
+    /// Snapshot task ready to be written to disk (commit queue was already drained).
     std::shared_ptr<SnapTask> snap_task;
+    bool snap_task_ready = false;
+
+    /// Asynchronous snapshot waiting for the RequestProcessor commit queue to drain.
+    bool pending_snapshot = false;
+    ptr<snapshot> pending_snapshot_meta;
+    async_result<bool>::handler_type pending_snapshot_handler;
+    std::chrono::steady_clock::time_point pending_snapshot_start;
+
     std::atomic<bool> shutdown_called{false};
 
     std::mutex & new_session_id_callback_mutex;
