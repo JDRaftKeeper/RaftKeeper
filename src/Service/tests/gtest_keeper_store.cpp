@@ -241,3 +241,113 @@ TEST_F(KeeperStoreTest, CheckStatDefaultsToWildcards)
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(response->error, Error::ZOK);
 }
+
+TEST_F(KeeperStoreTest, CreateRejectsInvalidPaths)
+{
+    const auto nodes_before = store.getNodesCount();
+    const auto root_children_before = store.getNode("/")->children;
+
+    for (const String & path : {String("//a"), String("/a/"), String("a"), String("/a//b"), String("")})
+    {
+        SCOPED_TRACE(path);
+        auto request = std::make_shared<ZooKeeperCreateRequest>();
+        request->path = path;
+        request->data = "data";
+        auto response = process(request);
+        ASSERT_NE(response, nullptr);
+        EXPECT_EQ(response->error, Error::ZBADARGUMENTS);
+        EXPECT_EQ(store.getNodesCount(), nodes_before);
+        EXPECT_EQ(store.getNode("/")->children, root_children_before);
+        EXPECT_FALSE(store.exists(path));
+
+        auto create_if_not_exists = std::make_shared<ZooKeeperCreateRequest>();
+        create_if_not_exists->path = path;
+        create_if_not_exists->not_exists = true;
+        auto create_if_not_exists_response = process(create_if_not_exists);
+        ASSERT_NE(create_if_not_exists_response, nullptr);
+        EXPECT_EQ(create_if_not_exists_response->error, Error::ZBADARGUMENTS);
+        EXPECT_EQ(store.getNodesCount(), nodes_before);
+    }
+
+    /// The root path remains valid and reports the existing node.
+    auto root_request = std::make_shared<ZooKeeperCreateRequest>();
+    root_request->path = "/";
+    auto root_response = process(root_request);
+    ASSERT_NE(root_response, nullptr);
+    EXPECT_EQ(root_response->error, Error::ZNODEEXISTS);
+    EXPECT_EQ(store.getNodesCount(), nodes_before);
+
+    create("/valid");
+    EXPECT_NE(store.getNode("/valid"), nullptr);
+}
+
+TEST_F(KeeperStoreTest, SetRejectsInvalidPaths)
+{
+    create("/node", "original");
+    const auto node_stat_before = store.getNode("/node")->statForResponse().toString();
+
+    for (const String & path : {String("//node"), String("/node/"), String("relative"), String("/a//b"), String("")})
+    {
+        SCOPED_TRACE(path);
+        auto request = std::make_shared<ZooKeeperSetRequest>();
+        request->path = path;
+        request->data = "changed";
+        auto response = process(request);
+        ASSERT_NE(response, nullptr);
+        EXPECT_EQ(response->error, Error::ZBADARGUMENTS);
+        EXPECT_EQ(store.getNode("/node")->data, "original");
+        EXPECT_EQ(store.getNode("/node")->statForResponse().toString(), node_stat_before);
+    }
+
+    /// The root path remains valid for Set.
+    auto root_request = std::make_shared<ZooKeeperSetRequest>();
+    root_request->path = "/";
+    root_request->data = "root changed";
+    auto root_response = process(root_request);
+    ASSERT_NE(root_response, nullptr);
+    EXPECT_EQ(root_response->error, Error::ZOK);
+    EXPECT_EQ(store.getNode("/")->data, "root changed");
+}
+
+TEST_F(KeeperStoreTest, MultiCreateRejectsInvalidPathWithoutCreatingOrWatching)
+{
+    /// Register an exists watch on the valid path that the transaction would create first.
+    auto exists_request = std::make_shared<ZooKeeperExistsRequest>();
+    exists_request->path = "/multi_valid";
+    exists_request->has_watch = true;
+    auto exists_response = process(exists_request);
+    ASSERT_NE(exists_response, nullptr);
+    EXPECT_EQ(exists_response->error, Error::ZNONODE);
+    ASSERT_EQ(store.getWatchedPathsCount(), 1u);
+
+    const auto nodes_before = store.getNodesCount();
+    Coordination::Requests sub_requests;
+    auto valid_create = std::make_shared<Coordination::CreateRequest>();
+    valid_create->path = "/multi_valid";
+    valid_create->data = "data";
+    sub_requests.push_back(valid_create);
+    auto invalid_create = std::make_shared<Coordination::CreateRequest>();
+    invalid_create->path = "//multi_bad";
+    invalid_create->data = "data";
+    sub_requests.push_back(invalid_create);
+
+    auto multi = std::make_shared<ZooKeeperMultiRequest>(sub_requests, Coordination::ACLs{});
+    multi->xid = ++xid;
+    KeeperStore::KeeperResponsesQueue responses;
+    store.processRequest(responses, {multi, session_id, xid});
+
+    ResponseForSession response;
+    ASSERT_TRUE(responses.tryPop(response));
+    auto * multi_response = dynamic_cast<ZooKeeperMultiResponse *>(response.response.get());
+    ASSERT_NE(multi_response, nullptr);
+    ASSERT_EQ(multi_response->responses.size(), 2u);
+    EXPECT_EQ(multi_response->responses[1]->error, Error::ZBADARGUMENTS);
+
+    /// The failed transaction was rolled back, and the CREATED watch on the first subrequest did not fire.
+    EXPECT_EQ(store.getNodesCount(), nodes_before);
+    EXPECT_EQ(store.getNode("/multi_valid"), nullptr);
+    EXPECT_EQ(store.getNode("//multi_bad"), nullptr);
+    EXPECT_EQ(store.getWatchedPathsCount(), 1u);
+    ResponseForSession extra;
+    EXPECT_FALSE(responses.tryPop(extra));
+}

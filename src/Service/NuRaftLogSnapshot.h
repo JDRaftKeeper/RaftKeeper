@@ -271,6 +271,8 @@ private:
     std::optional<UInt32> loaded_objects_count;
     std::atomic<bool> loaded_zxid{false};
     std::atomic<bool> loaded_session_id{false};
+    /// Whether any parsed snapshot object uses V4+ format, which requires OBJECTCOUNT.
+    std::atomic<bool> loaded_v4_format{false};
 
     std::vector<BucketEdges> all_objects_edges;
     std::vector<BucketNodes> all_objects_nodes;

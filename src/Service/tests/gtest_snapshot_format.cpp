@@ -1,6 +1,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 
 #include <Common/IO/ReadBufferFromMemory.h>
 #include <gtest/gtest.h>
@@ -17,8 +18,35 @@ using namespace RK;
 using namespace Coordination;
 using namespace nuraft;
 
+namespace RK
+{
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_SNAPSHOT;
+    extern const int SNAPSHOT_OBJECT_INCOMPLETE;
+}
+}
+
 namespace
 {
+
+template <typename F>
+void expectErrorCode(F && f, int expected)
+{
+    try
+    {
+        f();
+        FAIL() << "Expected RK::Exception with code " << expected;
+    }
+    catch (const RK::Exception & e)
+    {
+        EXPECT_EQ(e.code(), expected);
+    }
+    catch (...)
+    {
+        FAIL() << "Unexpected exception type";
+    }
+}
 
 String readFile(const String & path)
 {
@@ -311,6 +339,249 @@ TEST_F(SnapshotFormatTest, InvalidAndTruncatedHeadersAreRejected)
         KeeperStore restored(500);
         EXPECT_THROW(writer.loadLatestSnapshot(restored), RK::Exception);
     }
+}
+
+TEST_F(SnapshotFormatTest, ServerParseSnapshotRequiresCompleteState)
+{
+    const SnapshotFormat format{SnapshotVersion::V4, SnapshotCodec::None};
+    for (const String & missing : {String("ZXID"), String("SESSIONID"), String("OBJECTCOUNT")})
+    {
+        SCOPED_TRACE(missing);
+        const String case_dir = dir + "/missing_" + missing;
+        auto paths = writeSource(case_dir + "/source", format);
+        IntMap counters{
+            {"ZXID", store.getZxid()},
+            {"SESSIONID", store.getSessionIDCounter()},
+            {"OBJECTCOUNT", static_cast<Int64>(paths.size())}};
+        counters.erase(missing);
+        serializeSnapshotMetadata(
+            counters,
+            store.getSessionAndTimeOut(),
+            store.getSessionAndAuth(),
+            store.getACLMap().getMapping(),
+            1,
+            format,
+            paths.at(1));
+
+        KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+        ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+        KeeperStore restored(500);
+        expectErrorCode(
+            [&] { manager.parseSnapshot(*manager.lastSnapshot(), restored); }, ErrorCodes::SNAPSHOT_OBJECT_INCOMPLETE);
+    }
+
+    {
+        const String case_dir = dir + "/missing_root";
+        store.removeNode("/");
+        /// The async writer serializes buckets directly, so it can build a checksummed snapshot without root.
+        writeSource(case_dir + "/source", format, 77, 7, "20260915010101", /*async=*/true);
+
+        KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+        ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+        KeeperStore restored(500);
+        expectErrorCode(
+            [&] { manager.parseSnapshot(*manager.lastSnapshot(), restored); }, ErrorCodes::SNAPSHOT_OBJECT_INCOMPLETE);
+    }
+}
+
+TEST_F(SnapshotFormatTest, RejectsOversizedBatchBeforeAllocation)
+{
+    snapshot meta(1, 1, config, store.getNodesCount());
+    KeeperSnapshotStore writer(dir, meta, 100, 1, SnapshotVersion::V4);
+    writer.init();
+    writer.createObjects(store, store.getZxid(), store.getSessionIDCounter());
+    auto metadata_path = writer.getObjectPaths().at(1);
+    auto original = readFile(metadata_path);
+
+    /// Corrupted SnapHead magic makes the parser fall back to headerless V0;
+    /// the magic bytes are then interpreted as a huge batch data_length.
+    {
+        auto corrupted = original;
+        corrupted[0] ^= 1;
+        writeFile(metadata_path, corrupted);
+        KeeperStore restored(500);
+        expectErrorCode([&] { writer.loadLatestSnapshot(restored); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+    }
+
+    /// A valid V4 header with a corrupted batch data_length must fail with
+    /// CORRUPTED_SNAPSHOT instead of attempting a multi-GiB allocation.
+    {
+        auto corrupted = original;
+        for (size_t i = 16; i < 20; ++i)
+            corrupted[i] = static_cast<char>(0xFF);
+        writeFile(metadata_path, corrupted);
+        KeeperStore restored(500);
+        expectErrorCode([&] { writer.loadLatestSnapshot(restored); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+    }
+}
+
+TEST_F(SnapshotFormatTest, LegacyV2WithoutObjectCountLoadsStrictly)
+{
+    const String case_dir = dir + "/legacy_v2";
+    auto paths = writeSource(case_dir + "/source", SnapshotFormat(SnapshotVersion::V2));
+    String metadata_path = paths.at(1);
+    IntMap counters{{"ZXID", store.getZxid()}, {"SESSIONID", store.getSessionIDCounter()}};
+    serializeMapV2(counters, 1, SnapshotFormat(SnapshotVersion::V2), metadata_path);
+
+    KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+    ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+    KeeperStore restored(500);
+    ASSERT_TRUE(manager.parseSnapshot(*manager.lastSnapshot(), restored));
+    checkRestored(restored, SnapshotVersion::V2);
+}
+
+TEST_F(SnapshotFormatTest, InvalidObjectCountRangeRejected)
+{
+    const SnapshotFormat format{SnapshotVersion::V4, SnapshotCodec::None};
+    for (int64_t invalid_count : {int64_t{-1}, static_cast<int64_t>(std::numeric_limits<UInt32>::max()) + 1})
+    {
+        SCOPED_TRACE(invalid_count);
+        const String case_dir = dir + "/invalid_object_count_" + std::to_string(invalid_count);
+        auto paths = writeSource(case_dir + "/source", format);
+        IntMap counters{
+            {"ZXID", store.getZxid()}, {"SESSIONID", store.getSessionIDCounter()}, {"OBJECTCOUNT", invalid_count}};
+        serializeSnapshotMetadata(
+            counters,
+            store.getSessionAndTimeOut(),
+            store.getSessionAndAuth(),
+            store.getACLMap().getMapping(),
+            1,
+            format,
+            paths.at(1));
+
+        KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+        ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+        KeeperStore restored(500);
+        expectErrorCode(
+            [&] { manager.parseSnapshot(*manager.lastSnapshot(), restored); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+    }
+
+    /// A valid OBJECTCOUNT matching the object files still loads strictly.
+    const String valid_dir = dir + "/valid_object_count";
+    auto paths = writeSource(valid_dir + "/source", format);
+    IntMap counters{
+        {"ZXID", store.getZxid()}, {"SESSIONID", store.getSessionIDCounter()}, {"OBJECTCOUNT", static_cast<Int64>(paths.size())}};
+    serializeSnapshotMetadata(
+        counters,
+        store.getSessionAndTimeOut(),
+        store.getSessionAndAuth(),
+        store.getACLMap().getMapping(),
+        1,
+        format,
+        paths.at(1));
+    KeeperSnapshotManager manager(valid_dir + "/source", 3, 100);
+    ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+    KeeperStore restored(500);
+    ASSERT_TRUE(manager.parseSnapshot(*manager.lastSnapshot(), restored));
+    checkRestored(restored, SnapshotVersion::V4);
+}
+
+TEST_F(SnapshotFormatTest, RootNodeRestoredFromSnapshot)
+{
+    auto root = store.getNode("/");
+    ASSERT_NE(root, nullptr);
+    root->data = "root data";
+    root->acl_id = 424242;
+    root->stat.czxid = 11;
+    root->stat.mzxid = 22;
+    root->stat.ctime = 33;
+    root->stat.mtime = 44;
+    root->stat.version = 5;
+    root->stat.cversion = 6;
+    root->stat.pzxid = 77;
+    root->stat.dataLength = static_cast<int32_t>(root->data.size());
+
+    const String case_dir = dir + "/root";
+    snapshot meta(77, 7, config, store.getNodesCount());
+    KeeperSnapshotStore writer(case_dir + "/source", meta, 2, 1, {SnapshotVersion::V4, SnapshotCodec::None});
+    writer.init("20260915010101");
+    ASSERT_EQ(writer.createObjects(store, store.getZxid(), store.getSessionIDCounter()), 4);
+
+    auto check_root = [&](KeeperStore & restored)
+    {
+        auto restored_root = restored.getNode("/");
+        ASSERT_NE(restored_root, nullptr);
+        EXPECT_EQ(restored_root->data, root->data);
+        EXPECT_EQ(restored_root->acl_id, root->acl_id);
+        EXPECT_EQ(restored_root->stat.czxid, root->stat.czxid);
+        EXPECT_EQ(restored_root->stat.mzxid, root->stat.mzxid);
+        EXPECT_EQ(restored_root->stat.ctime, root->stat.ctime);
+        EXPECT_EQ(restored_root->stat.mtime, root->stat.mtime);
+        EXPECT_EQ(restored_root->stat.version, root->stat.version);
+        EXPECT_EQ(restored_root->stat.cversion, root->stat.cversion);
+        EXPECT_EQ(restored_root->stat.pzxid, root->stat.pzxid);
+        EXPECT_EQ(restored_root->stat.dataLength, root->stat.dataLength);
+        EXPECT_EQ(restored_root->children, root->children);
+    };
+
+    KeeperStore non_strict(500);
+    writer.loadLatestSnapshot(non_strict);
+    check_root(non_strict);
+
+    KeeperStore strict(500);
+    writer.loadLatestSnapshot(strict, /*require_complete_state=*/true);
+    check_root(strict);
+
+    KeeperStore manager_restored(500);
+    KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+    ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+    ASSERT_TRUE(manager.parseSnapshot(*manager.lastSnapshot(), manager_restored));
+    check_root(manager_restored);
+}
+
+TEST_F(SnapshotFormatTest, AsyncWriterRejectsInvalidNodePaths)
+{
+    store.addNode("//bad", std::make_shared<KeeperNode>());
+    auto meta = cs_new<snapshot>(1, 1, config, store.getNodesCount());
+    async_result<bool>::handler_type done = [](bool, ptr<std::exception> &) {};
+    SnapTask task(meta, store, done);
+    KeeperSnapshotStore writer(dir, *meta, 100, 1, {SnapshotVersion::V4, SnapshotCodec::None});
+    writer.init();
+    expectErrorCode([&] { writer.createObjectsAsync(task); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+}
+
+TEST_F(SnapshotFormatTest, RejectsInvalidNodePaths)
+{
+    auto node = std::make_shared<KeeperNode>();
+    node->data = "x";
+
+    for (const String & path : {String("//"), String("/trailing/"), String("relative"), String(""), String("/a//b")})
+    {
+        SCOPED_TRACE(path);
+        SnapshotBatchBody batch;
+        batch.type = SnapshotBatchType::SNAPSHOT_TYPE_DATA;
+        batch.add(serializeKeeperNode(path, node, SnapshotVersion::V4));
+
+        KeeperStore target(500);
+        BucketEdges edges{};
+        BucketNodes nodes{};
+        expectErrorCode(
+            [&] { parseBatchDataV2(target, batch, edges, nodes, SnapshotVersion::V4); }, ErrorCodes::CORRUPTED_SNAPSHOT);
+    }
+
+    SnapshotBatchBody valid;
+    valid.type = SnapshotBatchType::SNAPSHOT_TYPE_DATA;
+    for (const String & path : {String("/"), String("/valid"), String("/valid/child")})
+        valid.add(serializeKeeperNode(path, node, SnapshotVersion::V4));
+
+    KeeperStore target(500);
+    BucketEdges edges{};
+    BucketNodes nodes{};
+    parseBatchDataV2(target, valid, edges, nodes, SnapshotVersion::V4);
+    size_t parsed = 0;
+    for (const auto & bucket : nodes)
+        parsed += bucket.size();
+    EXPECT_EQ(parsed, 3u);
+}
+
+TEST_F(SnapshotFormatTest, RejectsEmptyChildNameDuringSerialization)
+{
+    store.getNode("/")->children.insert("");
+    snapshot meta(1, 1, config, store.getNodesCount());
+    KeeperSnapshotStore writer(dir + "/bad_tree", meta, 100, 1, SnapshotVersion::V4);
+    writer.init();
+    expectErrorCode(
+        [&] { writer.createObjects(store, store.getZxid(), store.getSessionIDCounter()); }, ErrorCodes::CORRUPTED_SNAPSHOT);
 }
 
 TEST_F(SnapshotFormatTest, CorruptedBodyIsRejected)

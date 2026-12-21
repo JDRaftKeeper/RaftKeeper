@@ -91,6 +91,9 @@ void KeeperSnapshotStore::serializeNodeV2(
     uint64_t & processed,
     uint32_t & checksum)
 {
+    if (!isValidSnapshotNodePath(path))
+        throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Invalid node path {} while serializing snapshot", path);
+
     auto node = store.getNode(path);
 
     /// In case of node is deleted
@@ -149,7 +152,11 @@ void KeeperSnapshotStore::serializeNodeV2(
         path_with_slash += '/';
 
     for (const auto & child : node->children)
+    {
+        if (child.empty())
+            throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Empty child name under {} while serializing snapshot", path);
         serializeNodeV2(out, batch, store, path_with_slash + child, processed, checksum);
+    }
 }
 
 uint32_t KeeperSnapshotStore::serializeNodeAsync(
@@ -215,6 +222,9 @@ uint32_t KeeperSnapshotStore::serializeNodeAsync(
 void KeeperSnapshotStore::appendNodeToBatchV2(
     ptr<SnapshotBatchBody> batch, const String & path, std::shared_ptr<KeeperNode> node, SnapshotVersion version)
 {
+    if (!isValidSnapshotNodePath(path))
+        throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Invalid node path {} while serializing snapshot", path);
+
     WriteBufferFromNuraftBuffer buf;
 
     Coordination::write(path, buf);
@@ -463,6 +473,8 @@ void KeeperSnapshotStore::parseObject(KeeperStore & store, String obj_path, Buck
             ReadBufferFromMemory format_buffer(format_bytes, format_size);
             object_format = readSnapshotFormat(format_buffer);
             version_from_obj = object_format.version;
+            if (version_from_obj >= SnapshotVersion::V4)
+                loaded_v4_format.store(true);
             read_size += format_size;
             LOG_DEBUG(log, "Got snapshot file header with version {}", toString(version_from_obj));
         }
@@ -492,6 +504,19 @@ void KeeperSnapshotStore::parseObject(KeeperStore & store, String obj_path, Buck
         }
 
         parseBatchHeader(snap_fs, header);
+
+        /// Reject corrupted batch headers before allocating based on data_length.
+        if (read_size > file_size || SnapshotBatchHeader::HEADER_SIZE > file_size - read_size
+            || header.data_length > file_size - read_size - SnapshotBatchHeader::HEADER_SIZE)
+        {
+            throw Exception(
+                ErrorCodes::CORRUPTED_SNAPSHOT,
+                "Snapshot object {} batch exceeds file bounds: offset {}, data_length {}, file_size {}",
+                obj_path,
+                read_size,
+                header.data_length,
+                file_size);
+        }
 
         checksum = updateCheckSum(checksum, header.data_crc);
         String body_string(header.data_length, '0');
@@ -577,6 +602,7 @@ void KeeperSnapshotStore::loadLatestSnapshot(KeeperStore & store, bool require_c
     loaded_objects_count.reset();
     loaded_zxid = false;
     loaded_session_id = false;
+    loaded_v4_format = false;
 
     // The object IDs are consecutive starting from 1,
     // so the first number must be 1, and the last number must be the total count.
@@ -617,7 +643,8 @@ void KeeperSnapshotStore::loadLatestSnapshot(KeeperStore & store, bool require_c
     thread_pool.wait();
     LOG_INFO(log, "Parsing snapshot objects costs {}ms", watch.elapsedMilliseconds());
 
-    if (require_complete_state && !loaded_objects_count)
+    /// OBJECTCOUNT was introduced in v2.2.0 alongside V4 snapshots; legacy snapshots omit it.
+    if (require_complete_state && loaded_v4_format && !loaded_objects_count)
         throw Exception(ErrorCodes::SNAPSHOT_OBJECT_INCOMPLETE, "Snapshot metadata does not contain OBJECTCOUNT");
 
     if (loaded_objects_count && *loaded_objects_count != objects_path.size())
@@ -896,7 +923,7 @@ bool KeeperSnapshotManager::parseSnapshot(const snapshot & meta, KeeperStore & s
         throw Exception(ErrorCodes::SNAPSHOT_NOT_EXISTS, "Error when parsing snapshot {}, for it does not exist", meta.get_last_log_idx());
     }
     ptr<KeeperSnapshotStore> store = it->second;
-    store->loadLatestSnapshot(storage);
+    store->loadLatestSnapshot(storage, /*require_complete_state=*/true);
     return true;
 }
 

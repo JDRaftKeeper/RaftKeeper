@@ -192,8 +192,6 @@ ptr<KeeperNodeWithPath>parseKeeperNode(const String & buf, SnapshotVersion versi
     Coordination::read(node->is_sequential, in);
     Coordination::read(node->stat, in);
 
-    node->children.reserve(node->stat.numChildren);
-
     return node_with_path;
 }
 
@@ -435,6 +433,15 @@ ptr<SnapshotBatchBody> SnapshotBatchBody::parse(const String & data)
     return batch_body;
 }
 
+bool isValidSnapshotNodePath(const String & path)
+{
+    if (path.empty() || path[0] != '/')
+        return false;
+    if (path == "/")
+        return true;
+    return path.back() != '/' && path.find("//") == String::npos;
+}
+
 void parseBatchDataV2(KeeperStore & store, SnapshotBatchBody & batch, BucketEdges & buckets_edges, BucketNodes & bucket_nodes, SnapshotVersion version)
 {
     for (size_t i = 0; i < batch.size(); i++)
@@ -456,6 +463,9 @@ void parseBatchDataV2(KeeperStore & store, SnapshotBatchBody & batch, BucketEdge
             throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot is corrupted, can't parse the {}th node in batch", i + 1);
         }
 
+        if (!isValidSnapshotNodePath(path))
+            throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot contains invalid node path {}", path);
+
         if (version == SnapshotVersion::V0)
             node->acl_id = 0;
 
@@ -473,7 +483,7 @@ void parseBatchDataV2(KeeperStore & store, SnapshotBatchBody & batch, BucketEdge
         {
             auto rslash_pos = path.rfind('/');
 
-            if (unlikely(rslash_pos < 0))
+            if (unlikely(rslash_pos == String::npos))
                 throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Can't find parent path for path {}", path);
 
             auto parent_path = rslash_pos == 0 ? "/" : path.substr(0, rslash_pos);
@@ -565,6 +575,8 @@ IntMap parseBatchIntMapV2(KeeperStore & store, std::optional<UInt32> & object_co
             throw Exception(
                 ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot is corrupted, can't parse the {}th element of int_map in batch", i + 1);
         }
+        if (key == "OBJECTCOUNT" && (value < 0 || value > static_cast<int64_t>(std::numeric_limits<UInt32>::max())))
+            throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot metadata contains invalid OBJECTCOUNT {}", value);
         int_map[key] = value;
     }
     if (int_map.contains("ZXID"))
@@ -577,7 +589,7 @@ IntMap parseBatchIntMapV2(KeeperStore & store, std::optional<UInt32> & object_co
     }
     if (int_map.contains("OBJECTCOUNT"))
     {
-        object_count = int_map["OBJECTCOUNT"];
+        object_count = static_cast<UInt32>(int_map["OBJECTCOUNT"]);
     }
     return int_map;
 }
