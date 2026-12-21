@@ -733,7 +733,7 @@ class RaftKeeperInstance:
 
     def is_leader(self):
         data = self.send_4lw_cmd('stat')
-        return 'Mode: follower' not in data
+        return 'Mode: leader' in data or 'Mode: standalone' in data
 
     def follower_count(self):
         if not self.is_leader():
