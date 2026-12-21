@@ -225,6 +225,9 @@ String RuokCommand::run()
 namespace
 {
 
+/// Same response as ZooKeeper when the node is not in a serving role (e.g. LOOKING, no quorum).
+constexpr auto NOT_SERVING_RESPONSE = "This ZooKeeper instance is not currently serving requests\n";
+
 void print(IFourLetterCommand::StringBuffer & buf, const String & key, const String & value)
 {
     writeText("zk_", buf);
@@ -247,7 +250,7 @@ String MonitorCommand::run()
     Keeper4LWInfo keeper_info = keeper_dispatcher.getKeeper4LWInfo();
 
     if (!keeper_info.has_leader)
-        return "This instance is not currently serving requests";
+        return NOT_SERVING_RESPONSE;
 
     const auto & state_machine = keeper_dispatcher.getStateMachine();
 
@@ -355,6 +358,9 @@ String ServerStatCommand::run()
     const auto & stats = keeper_dispatcher.getKeeperConnectionStats();
     Keeper4LWInfo keeper_info = keeper_dispatcher.getKeeper4LWInfo();
 
+    if (!keeper_info.has_leader)
+        return NOT_SERVING_RESPONSE;
+
     write("RaftKeeper version", VERSION_FULL);
 
     StringBuffer latency;
@@ -380,6 +386,9 @@ String StatCommand::run()
 
     const auto & stats = keeper_dispatcher.getKeeperConnectionStats();
     Keeper4LWInfo keeper_info = keeper_dispatcher.getKeeper4LWInfo();
+
+    if (!keeper_info.has_leader)
+        return NOT_SERVING_RESPONSE;
 
     write("RaftKeeper version", VERSION_FULL);
 

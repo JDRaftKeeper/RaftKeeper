@@ -108,3 +108,26 @@ def test_restart_third_node(started_cluster):
 
     node1_zk.delete("/test_restart")
     close_zk_client(node1_zk)
+
+def test_four_word_commands_without_quorum(started_cluster):
+    node1.wait_for_join_cluster()
+    p = Pool(2)
+    try:
+        node2.stop_raftkeeper()
+        node3.stop_raftkeeper()
+
+        # Align with ZooKeeper: without quorum the node is not serving requests,
+        # instead of reporting a stale role (e.g. Mode: follower).
+        expected = "This ZooKeeper instance is not currently serving requests\n"
+        deadline = time.time() + 30
+        while node1.send_4lw_cmd("stat") != expected:
+            assert time.time() < deadline, "node1 should stop serving after losing quorum"
+            time.sleep(0.5)
+
+        assert node1.send_4lw_cmd("srvr") == expected
+        assert node1.send_4lw_cmd("mntr") == expected
+    finally:
+        p.map(start, [node2, node3])
+        node2.wait_for_join_cluster()
+        node3.wait_for_join_cluster()
+        p.close()
