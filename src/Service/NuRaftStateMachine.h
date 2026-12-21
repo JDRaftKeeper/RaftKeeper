@@ -314,6 +314,9 @@ private:
     uint64_t snapshot_creating_interval;
 
     std::atomic<int64_t> last_snapshot_time;
+    /// After a snapshot attempt times out waiting for the commit queue, skip automatic
+    /// snapshot scheduling until this steady-clock timestamp to avoid retrying every commit.
+    std::atomic<int64_t> skip_snapshot_until{0};
 
     /// When get a not exist node, return blank.
     KeeperNode default_node;

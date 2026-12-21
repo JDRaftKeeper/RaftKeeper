@@ -1,6 +1,7 @@
 #include <Service/KeeperStore.h>
 #include <Service/NuRaftFileLogStore.h>
 #include <Service/NuRaftStateMachine.h>
+#include <Service/RequestProcessor.h>
 #include <Service/KeeperCommon.h>
 #include <Service/tests/raft_test_common.h>
 #include <Common/IO/ReadBufferFromMemory.h>
@@ -1644,6 +1645,73 @@ TEST(RaftStateMachine, SetWatchesRestoresChildAndExistWatches)
     /// Silent registrations survive (exist watch on /exist_gone + child watch on
     /// /leaf), and session2's /parent watch was not consumed by the restore.
     ASSERT_EQ(machine.getStore().getTotalWatchesCount(), watches_before + 2);
+
+    machine.shutdown();
+    cleanDirectory(snap_dir);
+    cleanDirectory(log_dir);
+}
+
+TEST(RaftStateMachine, CreateSnapshotTimesOutOnStuckCommitQueue)
+{
+    String snap_dir(SNAP_DIR + "/snapshot_wait_timeout");
+    String log_dir(LOG_DIR + "/snapshot_wait_timeout");
+    cleanDirectory(snap_dir);
+    cleanDirectory(log_dir);
+
+    KeeperResponsesQueue queue;
+    RaftSettingsPtr setting_ptr = RaftSettings::getDefault();
+    ASSERT_EQ(setting_ptr->snapshot_wait_timeout_ms, 60000u);
+    setting_ptr->snapshot_wait_timeout_ms = 50;
+
+    auto request_processor = std::make_shared<RequestProcessor>(queue);
+    auto blocked_request = cs_new<ZooKeeperCreateRequest>();
+    blocked_request->path = "/blocked";
+    blocked_request->xid = 1;
+    RequestForSession blocked{blocked_request, 1, static_cast<int64_t>(getCurrentTimeMilliseconds())};
+    /// Fill the bounded queue without an apply thread so it can never drain.
+    for (size_t i = 0; i < 1000; ++i)
+        request_processor->commit(blocked);
+    ASSERT_EQ(request_processor->commitQueueSize(), 1000u);
+
+    std::mutex new_session_id_callback_mutex;
+    std::unordered_map<int64_t, ptr<std::condition_variable>> new_session_id_callback;
+    NuRaftStateMachine machine(
+        queue,
+        setting_ptr,
+        snap_dir,
+        log_dir,
+        10,
+        3,
+        new_session_id_callback_mutex,
+        new_session_id_callback,
+        nullptr,
+        "",
+        MAX_OBJECT_NODE_SIZE,
+        request_processor);
+
+    ptr<cluster_config> config = cs_new<cluster_config>(1, 0);
+    snapshot meta(1, 1, config);
+    bool callback_called = false;
+    bool callback_result = true;
+    ptr<std::exception> callback_error;
+
+    async_result<bool>::handler_type handler = [&](bool result, ptr<std::exception> & err)
+    {
+        callback_called = true;
+        callback_result = result;
+        callback_error = err;
+    };
+
+    const auto start = std::chrono::steady_clock::now();
+    machine.create_snapshot(meta, handler);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+    EXPECT_TRUE(callback_called);
+    EXPECT_FALSE(callback_result);
+    EXPECT_NE(callback_error, nullptr);
+    EXPECT_LT(elapsed_ms, 5000);
+    /// A timed-out attempt must not immediately retry on the next commit check.
+    EXPECT_FALSE(machine.chk_create_snapshot());
 
     machine.shutdown();
     cleanDirectory(snap_dir);

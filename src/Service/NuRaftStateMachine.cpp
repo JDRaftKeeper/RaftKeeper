@@ -1,4 +1,5 @@
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
 
@@ -19,6 +20,7 @@ namespace ErrorCodes
     extern const int NOT_IMPLEMENTED;
     extern const int STALE_LOG;
     extern const int GAP_BETWEEN_SNAPSHOT_AND_LOG;
+    extern const int LOGICAL_ERROR;
 }
 
 struct ReplayLogBatch
@@ -256,20 +258,46 @@ void NuRaftStateMachine::shutdown()
 
 bool NuRaftStateMachine::chk_create_snapshot()
 {
+    if (in_snapshot)
+        return false;
+    const auto skip_until = skip_snapshot_until.load(std::memory_order_relaxed);
+    if (skip_until > 0 && static_cast<int64_t>(getCurrentTimeMicroseconds()) < skip_until)
+        return false;
     Poco::Timestamp now;
-    return !in_snapshot && now > last_snapshot_time + snapshot_creating_interval;
+    return now > last_snapshot_time + snapshot_creating_interval;
 }
 
 void NuRaftStateMachine::create_snapshot(snapshot & s, async_result<bool>::handler_type & when_done)
 {
-    size_t wait_times = 0;
-    while (request_processor && request_processor->commitQueueSize() != 0)
+    if (request_processor && request_processor->commitQueueSize() != 0)
     {
-        /// wait commit queue empty
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        if (++wait_times % 1000 == 0)
+        const auto wait_start = std::chrono::steady_clock::now();
+        const auto wait_timeout = std::chrono::milliseconds(raft_settings->snapshot_wait_timeout_ms);
+        size_t wait_times = 0;
+        while (request_processor->commitQueueSize() != 0 && std::chrono::steady_clock::now() - wait_start < wait_timeout)
         {
-            LOG_WARNING(log, "Wait commit queue to empty");
+            /// wait commit queue empty
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (++wait_times % 1000 == 0)
+                LOG_WARNING(log, "Wait commit queue to empty, size {}", request_processor->commitQueueSize());
+        }
+
+        if (request_processor->commitQueueSize() != 0)
+        {
+            LOG_WARNING(
+                log,
+                "Commit queue still has {} requests after waiting {} ms, skip this snapshot",
+                request_processor->commitQueueSize(),
+                raft_settings->snapshot_wait_timeout_ms);
+            /// Avoid retrying on every commit when automatic snapshot scheduling is active.
+            skip_snapshot_until.store(
+                static_cast<int64_t>(getCurrentTimeMicroseconds()) + static_cast<int64_t>(snapshot_creating_interval),
+                std::memory_order_relaxed);
+            ptr<std::exception> except
+                = std::make_shared<Exception>("Snapshot creation skipped: commit queue not drained", ErrorCodes::LOGICAL_ERROR);
+            bool ret = false;
+            when_done(ret, except);
+            return;
         }
     }
 
