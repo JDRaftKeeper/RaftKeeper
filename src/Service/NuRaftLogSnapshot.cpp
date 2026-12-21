@@ -916,7 +916,7 @@ bool KeeperSnapshotManager::parseSnapshot(const snapshot & meta, KeeperStore & s
         throw Exception(ErrorCodes::SNAPSHOT_NOT_EXISTS, "Error when parsing snapshot {}, for it does not exist", meta.get_last_log_idx());
     }
     ptr<KeeperSnapshotStore> store = it->second;
-    store->loadLatestSnapshot(storage);
+    store->loadLatestSnapshot(storage, /*require_complete_state=*/true);
     return true;
 }
 

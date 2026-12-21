@@ -340,6 +340,49 @@ TEST_F(SnapshotFormatTest, InvalidAndTruncatedHeadersAreRejected)
     }
 }
 
+TEST_F(SnapshotFormatTest, ServerParseSnapshotRequiresCompleteState)
+{
+    const SnapshotFormat format{SnapshotVersion::V4, SnapshotCodec::None};
+    for (const String & missing : {String("ZXID"), String("SESSIONID"), String("OBJECTCOUNT")})
+    {
+        SCOPED_TRACE(missing);
+        const String case_dir = dir + "/missing_" + missing;
+        auto paths = writeSource(case_dir + "/source", format);
+        IntMap counters{
+            {"ZXID", store.getZxid()},
+            {"SESSIONID", store.getSessionIDCounter()},
+            {"OBJECTCOUNT", static_cast<Int64>(paths.size())}};
+        counters.erase(missing);
+        serializeSnapshotMetadata(
+            counters,
+            store.getSessionAndTimeOut(),
+            store.getSessionAndAuth(),
+            store.getACLMap().getMapping(),
+            1,
+            format,
+            paths.at(1));
+
+        KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+        ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+        KeeperStore restored(500);
+        expectErrorCode(
+            [&] { manager.parseSnapshot(*manager.lastSnapshot(), restored); }, ErrorCodes::SNAPSHOT_OBJECT_INCOMPLETE);
+    }
+
+    {
+        const String case_dir = dir + "/missing_root";
+        store.removeNode("/");
+        /// The async writer serializes buckets directly, so it can build a checksummed snapshot without root.
+        writeSource(case_dir + "/source", format, 77, 7, "20260915010101", /*async=*/true);
+
+        KeeperSnapshotManager manager(case_dir + "/source", 3, 100);
+        ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+        KeeperStore restored(500);
+        expectErrorCode(
+            [&] { manager.parseSnapshot(*manager.lastSnapshot(), restored); }, ErrorCodes::SNAPSHOT_OBJECT_INCOMPLETE);
+    }
+}
+
 TEST_F(SnapshotFormatTest, RejectsOversizedBatchBeforeAllocation)
 {
     snapshot meta(1, 1, config, store.getNodesCount());
