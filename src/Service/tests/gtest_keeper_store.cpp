@@ -360,6 +360,167 @@ TEST_F(KeeperStoreTest, MultiCreateIfNotExistsFiresOnlyForActuallyCreatedNodes)
     EXPECT_EQ(events.size(), 2u);
 }
 
+TEST_F(KeeperStoreTest, MultiCreateIfNotExistsNoOpOnlyDoesNotFireWatches)
+{
+    create("/noopparent");
+    create("/noopparent/existing", "original");
+    registerExistsWatch("/noopparent/existing");
+    registerChildWatch("/noopparent");
+
+    auto multi = std::make_shared<ZooKeeperMultiRequest>();
+    multi->operation_type = ZooKeeperMultiRequest::OperationType::Write;
+    multi->requests.push_back(makeCreateRequest("/noopparent/existing", /*not_exists=*/true));
+
+    auto responses = processAll(multi);
+    ASSERT_EQ(responses.size(), 1u);
+    ASSERT_EQ(responses.back().response->error, Error::ZOK);
+    auto & multi_response = dynamic_cast<ZooKeeperMultiResponse &>(*responses.back().response);
+    ASSERT_EQ(multi_response.responses.size(), 1u);
+    EXPECT_EQ(multi_response.responses[0]->error, Error::ZOK);
+    EXPECT_TRUE(collectWatchEvents(responses).empty());
+
+    ASSERT_NE(store.getNode("/noopparent/existing"), nullptr);
+    EXPECT_EQ(store.getNode("/noopparent/existing")->data, "original");
+    auto parent = store.getNode("/noopparent");
+    ASSERT_NE(parent, nullptr);
+    EXPECT_EQ(parent->stat.numChildren, 1u);
+    EXPECT_EQ(parent->children.size(), 1u);
+}
+
+TEST_F(KeeperStoreTest, MultiCreateIfNotExistsRollsBackWithoutFiringWatches)
+{
+    create("/rollbackparent");
+    registerExistsWatch("/rollbackparent/new");
+    registerChildWatch("/rollbackparent");
+    const auto parent_stat_before = store.getNode("/rollbackparent")->statForResponse();
+
+    auto multi = std::make_shared<ZooKeeperMultiRequest>();
+    multi->operation_type = ZooKeeperMultiRequest::OperationType::Write;
+    multi->requests.push_back(makeCreateRequest("/rollbackparent/new", /*not_exists=*/true));
+    auto missing_remove = std::make_shared<ZooKeeperRemoveRequest>();
+    missing_remove->path = "/rollbackparent/missing";
+    multi->requests.push_back(missing_remove);
+
+    auto responses = processAll(multi);
+    ASSERT_EQ(responses.size(), 1u);
+    ASSERT_EQ(responses.back().response->error, Error::ZOK);
+    auto & multi_response = dynamic_cast<ZooKeeperMultiResponse &>(*responses.back().response);
+    ASSERT_EQ(multi_response.responses.size(), 2u);
+    EXPECT_EQ(multi_response.responses[0]->error, Error::ZOK);
+    EXPECT_EQ(multi_response.responses[1]->error, Error::ZNONODE);
+    EXPECT_TRUE(collectWatchEvents(responses).empty());
+    EXPECT_EQ(store.getNode("/rollbackparent/new"), nullptr);
+    EXPECT_EQ(store.getNode("/rollbackparent")->statForResponse().toString(), parent_stat_before.toString());
+
+    /// Watches registered before the failed multi remain unconsumed.
+    auto create_responses = processAll(makeCreateRequest("/rollbackparent/new", /*not_exists=*/false));
+    ASSERT_FALSE(create_responses.empty());
+    ASSERT_EQ(create_responses.back().response->error, Error::ZOK);
+    const auto events = collectWatchEvents(create_responses);
+    EXPECT_EQ(events.count({"/rollbackparent/new", Event::CREATED}), 1u);
+    EXPECT_EQ(events.count({"/rollbackparent", Event::CHILD}), 1u);
+    EXPECT_EQ(events.size(), 2u);
+}
+
+TEST_F(KeeperStoreTest, SequentialCreateIfNotExistsRejectedAndFiresNoWatches)
+{
+    create("/seqparent");
+    registerExistsWatch("/seqparent/seq");
+    registerChildWatch("/seqparent");
+
+    auto request = std::make_shared<ZooKeeperCreateRequest>();
+    request->path = "/seqparent/seq";
+    request->is_sequential = true;
+    request->not_exists = true;
+    auto responses = processAll(request);
+    ASSERT_EQ(responses.size(), 1u);
+    ASSERT_NE(responses.back().response, nullptr);
+    EXPECT_EQ(responses.back().response->error, Error::ZBADARGUMENTS);
+    EXPECT_TRUE(collectWatchEvents(responses).empty());
+    EXPECT_EQ(store.getNode("/seqparent/seq"), nullptr);
+
+    auto parent = store.getNode("/seqparent");
+    ASSERT_NE(parent, nullptr);
+    EXPECT_EQ(parent->stat.numChildren, 0u);
+    EXPECT_EQ(parent->children.size(), 0u);
+}
+
+TEST_F(KeeperStoreTest, MultiRemoveRecursiveFiresWatchesForRemovedSubtree)
+{
+    create("/mrrparent");
+    create("/mrrparent/child");
+    create("/mrrparent/child/grandchild");
+
+    registerExistsWatch("/mrrparent");
+    registerExistsWatch("/mrrparent/child");
+    registerExistsWatch("/mrrparent/child/grandchild");
+    registerChildWatch("/");
+
+    auto remove = std::make_shared<ZooKeeperRemoveRecursiveRequest>();
+    remove->path = "/mrrparent";
+    auto multi = std::make_shared<ZooKeeperMultiRequest>();
+    multi->operation_type = ZooKeeperMultiRequest::OperationType::Write;
+    multi->requests.push_back(remove);
+
+    auto responses = processAll(multi);
+    ASSERT_FALSE(responses.empty());
+    ASSERT_EQ(responses.back().response->error, Error::ZOK);
+    auto & multi_response = dynamic_cast<ZooKeeperMultiResponse &>(*responses.back().response);
+    ASSERT_EQ(multi_response.responses.size(), 1u);
+    EXPECT_EQ(multi_response.responses[0]->error, Error::ZOK);
+    EXPECT_EQ(store.getNode("/mrrparent"), nullptr);
+    EXPECT_EQ(store.getNode("/mrrparent/child"), nullptr);
+    EXPECT_EQ(store.getNode("/mrrparent/child/grandchild"), nullptr);
+
+    const auto events = collectWatchEvents(responses);
+    EXPECT_EQ(events.count({"/mrrparent", Event::DELETED}), 1u);
+    EXPECT_EQ(events.count({"/mrrparent/child", Event::DELETED}), 1u);
+    EXPECT_EQ(events.count({"/mrrparent/child/grandchild", Event::DELETED}), 1u);
+    EXPECT_EQ(events.count({"/", Event::CHILD}), 1u);
+    EXPECT_EQ(events.size(), 4u);
+}
+
+TEST_F(KeeperStoreTest, MultiRemoveRecursiveRollbackDoesNotFireWatches)
+{
+    create("/mrr_rb_parent");
+    create("/mrr_rb_parent/child");
+    registerExistsWatch("/mrr_rb_parent");
+    registerExistsWatch("/mrr_rb_parent/child");
+    registerChildWatch("/");
+
+    auto remove = std::make_shared<ZooKeeperRemoveRecursiveRequest>();
+    remove->path = "/mrr_rb_parent";
+    auto missing_remove = std::make_shared<ZooKeeperRemoveRequest>();
+    missing_remove->path = "/mrr_rb_parent/missing";
+    auto multi = std::make_shared<ZooKeeperMultiRequest>();
+    multi->operation_type = ZooKeeperMultiRequest::OperationType::Write;
+    multi->requests.push_back(remove);
+    multi->requests.push_back(missing_remove);
+
+    auto responses = processAll(multi);
+    ASSERT_EQ(responses.size(), 1u);
+    ASSERT_EQ(responses.back().response->error, Error::ZOK);
+    auto & multi_response = dynamic_cast<ZooKeeperMultiResponse &>(*responses.back().response);
+    ASSERT_EQ(multi_response.responses.size(), 2u);
+    EXPECT_EQ(multi_response.responses[0]->error, Error::ZOK);
+    EXPECT_EQ(multi_response.responses[1]->error, Error::ZNONODE);
+    EXPECT_TRUE(collectWatchEvents(responses).empty());
+    EXPECT_NE(store.getNode("/mrr_rb_parent"), nullptr);
+    EXPECT_NE(store.getNode("/mrr_rb_parent/child"), nullptr);
+
+    /// Watches registered before the failed multi remain unconsumed.
+    auto retry = std::make_shared<ZooKeeperRemoveRecursiveRequest>();
+    retry->path = "/mrr_rb_parent";
+    auto retry_responses = processAll(retry);
+    ASSERT_FALSE(retry_responses.empty());
+    ASSERT_EQ(retry_responses.back().response->error, Error::ZOK);
+    const auto events = collectWatchEvents(retry_responses);
+    EXPECT_EQ(events.count({"/mrr_rb_parent", Event::DELETED}), 1u);
+    EXPECT_EQ(events.count({"/mrr_rb_parent/child", Event::DELETED}), 1u);
+    EXPECT_EQ(events.count({"/", Event::CHILD}), 1u);
+    EXPECT_EQ(events.size(), 3u);
+}
+
 TEST_F(KeeperStoreTest, CreateStillFiresWatches)
 {
     create("/cparent");

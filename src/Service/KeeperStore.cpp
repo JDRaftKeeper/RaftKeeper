@@ -270,6 +270,8 @@ struct StoreRequestCreate final : public StoreRequest
     std::pair<Coordination::ZooKeeperResponsePtr, Undo>
     process(KeeperStore & store, int64_t zxid, int64_t session_id, int64_t time) const override
     {
+        /// Reset before any early return so a repeated call cannot inherit stale state.
+        created = false;
         Poco::Logger * log = &(Poco::Logger::get("StoreRequestCreate"));
 
         Coordination::ZooKeeperResponsePtr response_ptr = zk_request->makeResponse();
@@ -385,7 +387,8 @@ struct StoreRequestCreate final : public StoreRequest
 
         created = true;
 
-        undo = [&store,
+        undo = [this,
+                &store,
                 session_id,
                 path_created,
                 pzxid,
@@ -393,6 +396,8 @@ struct StoreRequestCreate final : public StoreRequest
                 parent_path = getParentPath(request.path),
                 child_path,
                 acl_id] {
+            /// A rolled-back create did not happen; do not report it as created.
+            created = false;
             {
                 store.removeNode(path_created);
                 store.getACLMap().removeUsage(acl_id);
@@ -513,6 +518,8 @@ struct StoreRequestRemove final : public StoreRequest
         Coordination::ZooKeeperRemoveRequest & request = dynamic_cast<Coordination::ZooKeeperRemoveRequest &>(*zk_request);
         Undo undo;
 
+        /// Reset before any early return so a repeated call cannot inherit stale state.
+        removed = false;
         Poco::Logger * log = &(Poco::Logger::get("StoreRequestRemove"));
         auto node = store.getNode(request.path);
         if (node == nullptr)
@@ -565,7 +572,9 @@ struct StoreRequestRemove final : public StoreRequest
                 store.removeEphemeralNode(ephemeral_owner, request.path);
             }
 
-            undo = [prev_node, &store, ephemeral_owner, path = request.path, pzxid, child_basename] {
+            undo = [this, prev_node, &store, ephemeral_owner, path = request.path, pzxid, child_basename] {
+                /// A rolled-back remove did not happen; do not report it as removed.
+                removed = false;
                 if (prev_node->is_ephemeral)
                     store.addEphemeralNode(ephemeral_owner, path);
                 store.acl_map.addUsage(prev_node->acl_id);
@@ -619,6 +628,9 @@ struct StoreRequestRemoveRecursive final : public StoreRequest
         auto response = zk_request->makeResponse();
         auto & request_typed = dynamic_cast<Coordination::ZooKeeperRemoveRecursiveRequest &>(*zk_request);
         auto & response_typed = dynamic_cast<Coordination::ZooKeeperRemoveRecursiveResponse &>(*response);
+
+        /// Reset before any early return so a repeated call cannot inherit stale state.
+        removed_paths.clear();
 
         /// Removing the root would wipe the whole tree; ClickHouse Keeper rejects it.
         if (request_typed.path == "/")
@@ -742,8 +754,10 @@ struct StoreRequestRemoveRecursive final : public StoreRequest
         response_typed.error = Coordination::Error::ZOK;
         removed_paths = paths_to_remove;
 
-        Undo undo = [&store, removed_nodes, root_base, root_parent_path, root_parent_pzxid, has_root_parent]
+        Undo undo = [this, &store, removed_nodes, root_base, root_parent_path, root_parent_pzxid, has_root_parent]
         {
+            /// A rolled-back recursive remove did not happen; do not report removed paths.
+            removed_paths.clear();
             /// Re-add nodes root-first so parents exist before children are relinked.
             /// Each clone already carries its own children set, so subtree links restore
             /// automatically; we only relink the root into its surviving parent below.
@@ -1977,6 +1991,23 @@ void KeeperStore::processRequest(
                                 = multi_txn ? dynamic_cast<const StoreRequestCreate *>(multi_txn->concrete_requests[i].get()) : nullptr;
                             if (sub_create && !sub_create->created)
                                 continue;
+                            /// RemoveRecursive sub-op removes a whole subtree; fire a DELETED
+                            /// watch for every removed node (mirrors standalone handling).
+                            const auto * sub_remove_recursive
+                                = multi_txn ? dynamic_cast<const StoreRequestRemoveRecursive *>(multi_txn->concrete_requests[i].get()) : nullptr;
+                            if (sub_remove_recursive)
+                            {
+                                for (const auto & removed_path : sub_remove_recursive->removed_paths)
+                                {
+                                    auto watch_responses = watch_manager.processWatches(removed_path, Coordination::Event::DELETED);
+                                    if (!watch_responses.empty())
+                                    {
+                                        LOG_TRACE(log, "{} triggered {} watches", request_for_session.toSimpleString(), watch_responses.size());
+                                        set_response(responses_queue, watch_responses, ignore_response);
+                                    }
+                                }
+                                continue;
+                            }
                             auto watch_responses = watch_manager.processWatches(sub_zk_request->getPath(), sub_zk_request->getOpNum());
                             if (!watch_responses.empty())
                             {
