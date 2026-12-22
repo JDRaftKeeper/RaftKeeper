@@ -34,9 +34,10 @@ String CompactStrings::getString(int64_t i) const
 
 Strings CompactStrings::toStrings() const
 {
-    Strings ret(offsets.size());
-    for (size_t i = 1; i < offsets.size(); ++i)
-        ret[i - 1] = String(&data[offsets[i - 1]], offsets[i] - offsets[i - 1]);
+    Strings ret;
+    ret.reserve(offsets.size());
+    for (size_t i = 0; i < offsets.size(); ++i)
+        ret.push_back(getString(i));
     return ret;
 }
 
