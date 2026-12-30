@@ -430,7 +430,7 @@ def test_multi_read():
         close_zk_clients([genuine_zk, fake_zk])
 
 
-def test_create_if_not_exists():
+def test_create_if_not_exists(started_cluster):
     fake_zk = None
     try:
         fake_zk = get_fake_zk(True)
@@ -443,6 +443,45 @@ def test_create_if_not_exists():
         fake_zk.create_if_not_exists ('/test_create_if_not_exists/1')
 
         assert(list(sorted(fake_zk.get_children('/test_create_if_not_exists'))) == ['0', '1'])
+
+        # A real CreateIfNotExists create must fire the same data/child watches as Create.
+        watch_path = '/test_create_if_not_exists/watch_created'
+        events = []
+
+        def data_watch(event):
+            events.append((event.path, event.type))
+
+        def child_watch(event):
+            events.append((event.path, event.type))
+
+        def wait_for_events(expected, timeout=10.0, settle=0.5):
+            expected_sorted = sorted(expected)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and sorted(events) != expected_sorted:
+                time.sleep(0.05)
+            # Give unexpected duplicate/late events a bounded window to show up,
+            # then assert the exact event multiset.
+            quiet_deadline = min(deadline, time.monotonic() + settle)
+            while time.monotonic() < quiet_deadline:
+                if sorted(events) != expected_sorted:
+                    break
+                time.sleep(0.05)
+            assert sorted(events) == expected_sorted, f'expected {expected_sorted}, got {sorted(events)}'
+
+        fake_zk.exists(watch_path, watch=data_watch)
+        fake_zk.get_children('/test_create_if_not_exists', watch=child_watch)
+        fake_zk.create_if_not_exists(watch_path)
+        wait_for_events([
+            (watch_path, 'CREATED'),
+            ('/test_create_if_not_exists', 'CHILD'),
+        ])
+
+        # A no-op CreateIfNotExists on an existing node must not fire watches.
+        events.clear()
+        fake_zk.exists(watch_path, watch=data_watch)
+        fake_zk.get_children('/test_create_if_not_exists', watch=child_watch)
+        fake_zk.create_if_not_exists(watch_path)
+        wait_for_events([])
 
     finally:
         close_zk_clients([fake_zk])
