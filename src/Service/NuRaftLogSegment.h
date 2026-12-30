@@ -55,7 +55,12 @@ public:
     /// For existing closed segment
     NuRaftLogSegment(const String & log_dir_, UInt64 first_index_, UInt64 last_index_, const String & file_name_, const String & create_time_);
     /// For existing open segment
-    NuRaftLogSegment(const String & log_dir_, UInt64 first_index_, const String & file_name_, const String & create_time_);
+    NuRaftLogSegment(
+        const String & log_dir_,
+        UInt64 first_index_,
+        const String & file_name_,
+        const String & create_time_,
+        LogEntryCodec write_codec_ = LogEntryCodec::RAW);
 
     void load();
     inline UInt64 flush() const;

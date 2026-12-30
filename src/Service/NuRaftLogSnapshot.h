@@ -337,6 +337,9 @@ public:
     /// whether snapshot exists
     bool existSnapshot(const snapshot & meta) const;
 
+    /// Remove a snapshot from the in-memory map without deleting its files on disk.
+    bool discardSnapshot(const snapshot & meta);
+
     /// whether snapshot object exists
     bool existSnapshotObject(const snapshot & meta, ulong obj_id) const;
 
