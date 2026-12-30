@@ -91,6 +91,9 @@ struct RaftSettings
     UInt64 reserved_log_items;
     /// How many log items we have to collect to write new snapshot00
     UInt64 snapshot_distance;
+    /// Max milliseconds create_snapshot() waits for the commit queue to drain before skipping.
+    /// 0 is invalid and falls back to the default (60000) when loading configuration.
+    UInt64 snapshot_wait_timeout_ms;
     /// How many snapshots we want to store
     UInt64 max_stored_snapshots;
     /// How many milliseconds we will wait until RAFT shutdown

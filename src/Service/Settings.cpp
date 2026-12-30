@@ -79,6 +79,12 @@ void RaftSettings::loadFromConfig(const String & config_elem, const Poco::Util::
         election_timeout_lower_bound_ms = config.getUInt(get_key("election_timeout_lower_bound_ms"), Coordination::ELECTION_TIMEOUT_LOWER_BOUND_MS);
         election_timeout_upper_bound_ms = config.getUInt(get_key("election_timeout_upper_bound_ms"), Coordination::ELECTION_TIMEOUT_UPPER_BOUND_MS);
         snapshot_distance = config.getUInt(get_key("snapshot_distance"), 3000000);
+        snapshot_wait_timeout_ms = config.getUInt(get_key("snapshot_wait_timeout_ms"), 60000);
+        if (snapshot_wait_timeout_ms == 0)
+        {
+            LOG_WARNING(log, "Invalid snapshot_wait_timeout_ms 0, resetting to default 60000");
+            snapshot_wait_timeout_ms = 60000;
+        }
         max_stored_snapshots = config.getUInt(get_key("max_stored_snapshots"), 3);
         /// Log compaction is handled by compactLogStore() in NuRaftStateMachine,
         /// which compacts based on the oldest retained snapshot (same as ZooKeeper).
@@ -139,6 +145,7 @@ RaftSettingsPtr RaftSettings::getDefault()
     settings->election_timeout_upper_bound_ms = Coordination::ELECTION_TIMEOUT_UPPER_BOUND_MS;
     settings->reserved_log_items = std::numeric_limits<int32_t>::max(); /// disabled — compaction handled by compactLogStore() (ZooKeeper-style)
     settings->snapshot_distance = 3000000;
+    settings->snapshot_wait_timeout_ms = 60000;
     settings->max_stored_snapshots = 3;
     settings->shutdown_timeout = 5000;
     settings->startup_timeout = 6000000;
@@ -238,6 +245,8 @@ void Settings::dump(WriteBufferFromOwnString & buf) const
     write_int(raft_settings->reserved_log_items);
     writeText("snapshot_distance=", buf);
     write_int(raft_settings->snapshot_distance);
+    writeText("snapshot_wait_timeout_ms=", buf);
+    write_int(raft_settings->snapshot_wait_timeout_ms);
     writeText("async_snapshot=", buf);
     write_int(raft_settings->async_snapshot);
     writeText("max_stored_snapshots=", buf);
